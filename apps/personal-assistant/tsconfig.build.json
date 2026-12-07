@@ -1,0 +1,19 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"outDir": "./dist",
+		"rootDir": ".",
+		"paths": {
+			"@earendil-works/pi-agent-core": ["../../packages/agent/dist/index.d.ts"],
+			"@earendil-works/pi-agent-core/*": ["../../packages/agent/dist/*.d.ts"],
+			"@earendil-works/pi-ai": ["../../packages/ai/dist/index.d.ts"],
+			"@earendil-works/pi-ai/*": ["../../packages/ai/dist/*.d.ts", "../../packages/ai/dist/providers/*.d.ts"],
+			"@earendil-works/pi-coding-agent": ["../../packages/coding-agent/dist/index.d.ts"],
+			"@earendil-works/pi-coding-agent/*": ["../../packages/coding-agent/dist/*.d.ts"],
+			"@earendil-works/pi-tui": ["../../packages/tui/dist/index.d.ts"],
+			"@earendil-works/pi-tui/*": ["../../packages/tui/dist/*.d.ts"]
+		}
+	},
+	"include": ["src/**/*.ts", "evals/rag/run-rag-eval.ts"],
+	"exclude": ["node_modules", "dist", "test", "src/source-resolver.ts"]
+}

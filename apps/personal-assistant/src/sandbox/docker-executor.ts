@@ -11,6 +11,8 @@ import type { AssistantRuntime } from "../extension.ts";
 import type { HitlAuditStore } from "../tools/hitl.ts";
 import type { WorkspacePaths } from "../workspace.ts";
 
+export type DockerHostPathStyle = "windows" | "wsl_mnt";
+
 export interface DockerSandboxConfig {
 	image: string;
 	cpus: string;
@@ -20,6 +22,8 @@ export interface DockerSandboxConfig {
 	maxTimeoutMs: number;
 	taskWorkDir: string;
 	mountKnowledgeRw: boolean;
+	/** Path syntax used in `-v` bind mounts ("windows" for Docker Desktop, "wsl_mnt" for WSL2-bridged Linux Docker). */
+	hostPathStyle?: DockerHostPathStyle;
 }
 
 export interface DockerExecRequest {
@@ -87,12 +91,37 @@ const SandboxBashParams = Type.Object({
 	),
 });
 
-/** Normalize a Windows or POSIX host path into a clean Docker Desktop bind-mount path (forward slashes). */
-export function toDockerHostPath(hostPath: string): string {
+/** Normalize a Windows or POSIX host path into a Docker bind-mount path (Docker Desktop forward-slash or WSL /mnt/<drive>). */
+export function toDockerHostPath(hostPath: string, style: DockerHostPathStyle = "windows"): string {
 	if (hostPath.includes("\0")) {
 		throw new Error("Host path contains illegal null byte.");
 	}
-	return resolve(hostPath).replace(/\\/g, "/");
+	const forward = resolve(hostPath).replace(/\\/g, "/");
+	if (style === "wsl_mnt") {
+		const winDrive = forward.match(/^([a-zA-Z]):\/(.*)$/);
+		if (winDrive) {
+			return `/mnt/${winDrive[1].toLowerCase()}/${winDrive[2]}`;
+		}
+	}
+	return forward;
+}
+
+/** Detect whether the local Windows docker CLI talks to a WSL2 Linux daemon requiring /mnt/<drive> bind paths. */
+export function detectDockerHostPathStyle(dockerBin = "docker"): DockerHostPathStyle {
+	if (process.platform !== "win32") return "windows";
+	try {
+		const osInfo = execFileSync(dockerBin, ["info", "--format", "{{.OperatingSystem}}"], {
+			encoding: "utf8",
+			timeout: 4000,
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+		if (osInfo && !/docker desktop/i.test(osInfo) && /(?:ubuntu|debian|alpine|linux|wsl)/i.test(osInfo)) {
+			return "wsl_mnt";
+		}
+	} catch {
+		// Fall back to Docker Desktop default.
+	}
+	return "windows";
 }
 
 /** Map a host path inside workspace/evidence/knowledge to its corresponding Linux path inside the container. */
@@ -158,10 +187,11 @@ export function buildDockerRunArgs(
 	config: DockerSandboxConfig,
 	request: DockerExecRequest,
 ): { args: string[]; containerName: string } {
+	const style: DockerHostPathStyle = config.hostPathStyle ?? "windows";
 	const containerName = request.containerName ?? `pa-sandbox-${randomUUID().slice(0, 12)}`;
-	const hostTaskDir = toDockerHostPath(config.taskWorkDir);
-	const hostEvidenceDir = toDockerHostPath(workspace.evidenceDir);
-	const hostRawPdfsDir = toDockerHostPath(workspace.rawPdfsDir);
+	const hostTaskDir = toDockerHostPath(config.taskWorkDir, style);
+	const hostEvidenceDir = toDockerHostPath(workspace.evidenceDir, style);
+	const hostRawPdfsDir = toDockerHostPath(workspace.rawPdfsDir, style);
 
 	const args: string[] = [
 		"run",
@@ -195,7 +225,7 @@ export function buildDockerRunArgs(
 	}
 
 	if (config.mountKnowledgeRw) {
-		args.push("-v", `${toDockerHostPath(workspace.knowledgeDir)}:/knowledge:rw`);
+		args.push("-v", `${toDockerHostPath(workspace.knowledgeDir, style)}:/knowledge:rw`);
 	}
 
 	for (const [key, value] of SAFE_CONTAINER_ENV) {
@@ -212,6 +242,7 @@ export class DockerSandboxExecutor {
 	private readonly config: DockerSandboxConfig;
 	private readonly dockerBin: string;
 	private readonly runner: DockerProcessRunner;
+	private resolvedHostPathStyle: DockerHostPathStyle | undefined;
 
 	constructor(
 		workspace: WorkspacePaths,
@@ -221,6 +252,7 @@ export class DockerSandboxExecutor {
 		this.workspace = workspace;
 		this.dockerBin = options.dockerBin ?? "docker";
 		this.runner = options.runner ?? defaultDockerProcessRunner;
+		this.resolvedHostPathStyle = configOverrides.hostPathStyle;
 		this.config = {
 			image: configOverrides.image ?? DEFAULT_SANDBOX_IMAGE,
 			cpus: configOverrides.cpus ?? "2",
@@ -230,6 +262,7 @@ export class DockerSandboxExecutor {
 			maxTimeoutMs: configOverrides.maxTimeoutMs ?? MAX_TIMEOUT_MS,
 			taskWorkDir: configOverrides.taskWorkDir ?? resolve(workspace.artifactsDir, "sandbox-workspace"),
 			mountKnowledgeRw: configOverrides.mountKnowledgeRw ?? false,
+			hostPathStyle: configOverrides.hostPathStyle,
 		};
 	}
 
@@ -244,11 +277,20 @@ export class DockerSandboxExecutor {
 			mkdirSync(this.config.taskWorkDir, { recursive: true });
 		}
 
+		if (this.resolvedHostPathStyle === undefined) {
+			this.resolvedHostPathStyle =
+				this.runner === defaultDockerProcessRunner ? detectDockerHostPathStyle(this.dockerBin) : "windows";
+		}
+
 		const timeoutMs = Math.min(
 			this.config.maxTimeoutMs,
 			Math.max(1000, request.timeoutMs ?? this.config.defaultTimeoutMs),
 		);
-		const { args, containerName } = buildDockerRunArgs(this.workspace, this.config, request);
+		const { args, containerName } = buildDockerRunArgs(
+			this.workspace,
+			{ ...this.config, hostPathStyle: this.resolvedHostPathStyle },
+			request,
+		);
 		const startedAt = performance.now();
 
 		const outcome = await this.runner.run(this.dockerBin, args, timeoutMs, signal);

@@ -4,10 +4,25 @@
 	"private": true,
 	"description": "Local Windows personal AI assistant built on pi via ExtensionAPI and SDK",
 	"type": "module",
+	"main": "./dist/src/index.js",
+	"types": "./dist/src/index.d.ts",
 	"bin": {
-		"pi-assistant": "src/cli.ts"
+		"pi-assistant": "dist/src/cli.js"
 	},
+	"files": [
+		"dist",
+		"skills",
+		"scripts/parse_pdf.py",
+		"scripts/parse_office.py",
+		"docker",
+		"evals/golden",
+		"docs",
+		"assistant.config.example.json"
+	],
 	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"clean": "node ../../scripts/package-files.mjs clean dist",
+		"pack:local": "node scripts/pack-local.mjs",
 		"start": "node --import ./src/source-resolver.ts src/cli.ts",
 		"init": "node --import ./src/source-resolver.ts src/cli.ts --init",
 		"eval": "node --import ./src/source-resolver.ts evals/rag/run-rag-eval.ts --ablation",

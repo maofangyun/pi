@@ -15,6 +15,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { AssistantRuntime } from "../extension.ts";
+import type { AcceptanceCriterion } from "../runtime/task-run.ts";
 import type { TodoItem, TodoStore } from "./todo.ts";
 import {
 	computeUsageRatio,
@@ -61,6 +62,7 @@ export interface FidelityCompactionDetails {
 	sourceIndex: SourceIndex;
 	pinnedAnchors: PinnedAnchor[];
 	todos: TodoItem[];
+	acceptanceCriteria?: AcceptanceCriterion[];
 }
 
 export interface SessionHistoryHit {
@@ -89,6 +91,7 @@ export type L3SummarizerFn = (request: L3SummaryRequest) => Promise<{ text: stri
 
 export interface AttachCompactionOptions {
 	summarizer?: L3SummarizerFn;
+	getAcceptanceCriteria?: () => AcceptanceCriterion[];
 }
 
 /** L1 artifact spill thresholds (> 8KB or > 200 lines). */
@@ -502,6 +505,7 @@ export function assembleFidelityCompactionSummary(params: {
 	sourceIndex: SourceIndex;
 	pinnedAnchors: readonly PinnedAnchor[];
 	todos: readonly TodoItem[];
+	acceptanceCriteria?: readonly AcceptanceCriterion[];
 	degradedReason?: string;
 }): string {
 	const blocks: string[] = [];
@@ -521,6 +525,17 @@ export function assembleFidelityCompactionSummary(params: {
 				(anchor) => `[${anchor.id}${anchor.entryId ? ` entry=${anchor.entryId}` : ""}] ${anchor.text}`,
 			),
 			"</pinned_anchors>",
+		);
+	}
+
+	if (params.acceptanceCriteria && params.acceptanceCriteria.length > 0) {
+		blocks.push(
+			"<acceptance_criteria>",
+			...params.acceptanceCriteria.map(
+				(c) =>
+					`- [${c.id}] (${c.status}, source=${c.source}, verify=${c.verify}) ${c.description}${c.verificationEvidence ? ` | evidence=${c.verificationEvidence}` : ""}`,
+			),
+			"</acceptance_criteria>",
 		);
 	}
 
@@ -764,11 +779,13 @@ export function attachCompactionModule(
 				sessionId: ctx.sessionManager.getSessionId(),
 			});
 
+			const acceptanceCriteria = options.getAcceptanceCriteria?.() ?? [];
 			const fullSummary = assembleFidelityCompactionSummary({
 				llmSummary: summaryResult.text,
 				sourceIndex,
 				pinnedAnchors,
 				todos,
+				acceptanceCriteria,
 			});
 
 			circuitBreaker.recordSuccess();
@@ -778,6 +795,7 @@ export function attachCompactionModule(
 				sourceIndex,
 				pinnedAnchors,
 				todos,
+				acceptanceCriteria: acceptanceCriteria.length > 0 ? acceptanceCriteria : undefined,
 			};
 
 			return {

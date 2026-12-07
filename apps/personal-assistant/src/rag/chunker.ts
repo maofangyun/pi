@@ -6,7 +6,7 @@ import { estimateTextTokens } from "../context/token-estimator.ts";
 import type { MemoryEvent } from "../memory/event-store.ts";
 import type { ParsedDocument, ParsedSection } from "./parser.ts";
 
-export type ChunkSourceType = "markdown" | "pdf" | "memory_event";
+export type ChunkSourceType = "markdown" | "pdf" | "docx" | "pptx" | "html" | "epub" | "image" | "memory_event";
 
 export interface DocumentChunk {
 	chunkId: string;
@@ -25,6 +25,7 @@ export interface DocumentChunk {
 	chunkIndex: number;
 	eventId: string | null;
 	supersedes: string | null;
+	cloudDeny?: boolean;
 }
 
 export interface ChunkingOptions {
@@ -73,13 +74,14 @@ export function chunkDocument(doc: ParsedDocument, options: ChunkingOptions = {}
 		});
 
 		const sectionLabel = section.headings.length > 0 ? section.headings.join(" > ") : doc.title;
-		const pageStart = section.pageRange ? section.pageRange[0] : null;
-		const pageEnd = section.pageRange ? section.pageRange[1] : null;
+		const effectiveRange = section.slideRange ?? section.pageRange;
+		const pageStart = effectiveRange ? effectiveRange[0] : null;
+		const pageEnd = effectiveRange ? effectiveRange[1] : null;
 		const contextPrefix = buildL1ContextPrefix({
 			title: doc.title,
 			relPath: doc.relPath,
 			section: sectionLabel,
-			pageRange: section.pageRange,
+			pageRange: effectiveRange,
 			tags: doc.tags,
 			updatedAt: doc.updatedAt,
 		});
@@ -105,6 +107,7 @@ export function chunkDocument(doc: ParsedDocument, options: ChunkingOptions = {}
 				chunkIndex,
 				eventId: null,
 				supersedes: null,
+				cloudDeny: doc.cloudDeny,
 			});
 			chunkIndex += 1;
 		}

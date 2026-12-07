@@ -14,7 +14,37 @@ export {
 	type QueuedUserEvent,
 	type SessionAsyncController,
 } from "./async/session-async.ts";
-export { buildPiLaunchArgs, type ParsedAssistantCli, parseAssistantCliArgs } from "./cli-args.ts";
+export {
+	type AttachTaskRecoveryOptions,
+	attachTaskRecoveryModule,
+	type TaskCheckpointRecord,
+	TaskCheckpointStore,
+	type TaskRecoveryEvaluation,
+} from "./async/task-recovery.ts";
+export {
+	type RunHeadlessTaskOptions,
+	runHeadlessTask,
+} from "./cli.ts";
+export {
+	buildPiLaunchArgs,
+	executeHeadlessWithRunner,
+	type HeadlessRunResult,
+	mapTaskRunStatusToExitCode,
+	type ParsedAssistantCli,
+	type ParsedRunSubcommandOptions,
+	parseAssistantCliArgs,
+	parseRunSubcommandArgs,
+} from "./cli-args.ts";
+export {
+	attachCostCommand,
+	CostBudgetLedger,
+	type CostChannel,
+	type CostLedgerEntry,
+	type CostSummaryBreakdown,
+	formatCostReport,
+	type LongTermBudgetStatus,
+} from "./commands/cost.ts";
+export { attachCredentialsCommand } from "./commands/credentials.ts";
 export {
 	attachDoctorCommand,
 	type DoctorCheckItem,
@@ -45,6 +75,17 @@ export {
 	inferFeedbackCategory,
 } from "./commands/feedback.ts";
 export {
+	attachMemoryCommand,
+	type MemoryControlState,
+	MemoryControlStore,
+} from "./commands/memory.ts";
+export {
+	attachMigrateCommand,
+	type MigrationItemResult,
+	type MigrationReport,
+	migrateWorkspaceData,
+} from "./commands/migrate.ts";
+export {
 	attachPromoteSkillCommand,
 	buildPromoteSkillDraft,
 	normalizeSkillName,
@@ -53,20 +94,77 @@ export {
 	writeApprovedSkillDraft,
 } from "./commands/promote-skill.ts";
 export {
+	type AttachRewindOptions,
+	attachRewindCommand,
+	buildRewindPlan,
+	executeRewindPlan,
+	type RewindBranchRecord,
+	type RewindExecutionResult,
+	type RewindPlan,
+} from "./commands/rewind.ts";
+export {
+	archiveSessionRecord,
+	attachSessionCommand,
+	deleteSessionRecord,
+	exportSessionRecord,
+	listSessionRecords,
+	loadSessionMetaIndex,
+	renameSessionRecord,
+	type SessionDeleteResult,
+	type SessionExportResult,
+	type SessionMetaEntry,
+	type SessionMetaIndex,
+	type SessionSummaryRecord,
+	saveSessionMetaIndex,
+	searchSessionRecords,
+} from "./commands/session.ts";
+export {
+	attachSetupCommand,
+	runSetupImport,
+	type SetupImportOptions,
+	type SetupImportReport,
+	type SetupPreflightScan,
+	scanSetupPreflight,
+} from "./commands/setup.ts";
+export {
 	type AssistantConfig,
 	AssistantConfigError,
+	type AuxiliaryModelConfig,
+	type AuxiliaryTaskKind,
+	assertConfigHasNoPlaintextKeys,
+	type BudgetConfig,
+	type CloudBoundaryConfig,
+	DEFAULT_BUDGET_CONFIG,
+	DEFAULT_CLOUD_BOUNDARY_CONFIG,
+	DEFAULT_EGRESS_POLICY_CONFIG,
 	DEFAULT_FEATURE_FLAGS,
 	DEFAULT_MAIN_MODEL_CONFIG,
+	DEFAULT_MEDIA_LIMITS_CONFIG,
 	DEFAULT_OLLAMA_CONFIG,
+	DEFAULT_RETENTION_CONFIG,
+	DEFAULT_TOOLS_EXPOSURE_CONFIG,
+	type EgressPolicyConfig,
 	type FeatureFlags,
 	type LoadAssistantConfigOptions,
 	loadAssistantConfig,
 	type MainModelConfig,
+	type MediaLimitsConfig,
+	type ModelCatalogEntry,
+	type ModelSamplingConfig,
 	type OllamaConfig,
 	type OptionalApiProviderConfig,
 	type OptionalSearchConfig,
+	type RetentionConfig,
+	type ToolExposureProfile,
+	type ToolsExposureConfig,
+	type UserHookConfigEntry,
 	type WorkspaceConfig,
 } from "./config.ts";
+export {
+	AcceptanceCriteriaStore,
+	type AcceptanceCriterionInput,
+	attachAcceptanceCriteriaModule,
+} from "./context/acceptance-criteria.ts";
 export {
 	type AttachCompactionOptions,
 	assembleFidelityCompactionSummary,
@@ -93,6 +191,13 @@ export {
 	spillLargeToolOutput,
 } from "./context/compaction.ts";
 export {
+	attachProjectContextModule,
+	expandPromptTemplate,
+	type LoadedPromptTemplate,
+	loadProjectAgentsContext,
+	loadWorkspacePromptTemplates,
+} from "./context/project-context.ts";
+export {
 	type AgentStatusInput,
 	attachStatusBarModule,
 	buildAgentStatusBlock,
@@ -104,6 +209,7 @@ export {
 	ToolStatsTracker,
 } from "./context/status-bar.ts";
 export {
+	type AttachSystemPromptOptions,
 	attachSystemPromptModule,
 	buildAssistantSystemPromptPreamble,
 	compileStaticUserProfile,
@@ -151,6 +257,17 @@ export {
 	validateEvolutionProposal,
 } from "./evolve/trust-root.ts";
 export {
+	attachUserHooksModule,
+	computeHookScriptSha256,
+	defaultUserHookExecutor,
+	type UserHookExecutionPayload,
+	type UserHookExecutionResult,
+	type UserHookIntegrityStatus,
+	UserHookRunner,
+	type UserHookScriptExecutor,
+	verifyUserHookIntegrity,
+} from "./extensibility/user-hooks.ts";
+export {
 	type AssistantExtensionOptions,
 	type AssistantRuntime,
 	type AttachedAssistantModules,
@@ -184,10 +301,27 @@ export {
 	validateProfileCard,
 } from "./memory/profile-store.ts";
 export {
+	assertNoPlaintextSecrets,
+	redactSecretsInText,
+	redactSecretsInValue,
+	SecretGuardError,
+	type SecretMatch,
+	type SecretRedactionResult,
+	type SecretScanResult,
+	scanTextForSecrets,
+} from "./memory/secret-guard.ts";
+export {
+	attachRetentionCommand,
+	type CleanupOptions,
+	type CleanupReport,
+	cleanupExpiredRuntimeData,
+} from "./observability/retention.ts";
+export {
 	type AttachTraceOptions,
 	attachTraceModule,
 	computeCacheHitRate,
 	detectActivatedArtifact,
+	formatRunTraceChain,
 	formatTraceSummary,
 	summarizeTraceRecords,
 	type TraceBudgetConfig,
@@ -212,6 +346,15 @@ export {
 	enrichChunksWithL2Prefix,
 } from "./rag/chunker.ts";
 export {
+	type AttachCitationVerifierOptions,
+	attachCitationVerifierModule,
+	type CitationFailure,
+	type CitationVerificationContext,
+	type CitationVerificationReport,
+	normalizeForQuoteMatch,
+	verifyAnswerCitations,
+} from "./rag/citation-verifier.ts";
+export {
 	buildFtsMatchQuery,
 	cosineSimilarity,
 	HybridIndexStore,
@@ -233,12 +376,18 @@ export {
 } from "./rag/ollama-client.ts";
 export {
 	type MarkdownFrontmatter,
+	normalizeParsedOfficeDocument,
 	normalizeParsedPdf,
+	type OfficeExtractOptions,
 	type ParsedDocument,
 	type ParsedSection,
 	type PdfExtractOptions,
+	parseHtmlClipDocument,
+	parseImageNoteDocument,
 	parseMarkdownDocument,
+	parseOfficeDocument,
 	parsePdfDocument,
+	type RawOfficePayload,
 	type RawPdfPage,
 	type RawPdfPayload,
 	stripRepeatedPageHeadersFooters,
@@ -265,6 +414,26 @@ export {
 	readKnowledgeIndexOverview,
 } from "./rag/tools.ts";
 export {
+	acquireFileLock,
+	acquireFileLockSync,
+	appendJsonlAtomic,
+	type FileLockHandle,
+	type FileLockInfo,
+	type FileLockOptions,
+	FileLockTimeoutError,
+	getLockFilePath,
+	readLockOwner,
+	withFileLock,
+	withFileLockSync,
+} from "./runtime/file-lock.ts";
+export {
+	attachModelRouterModule,
+	type ModelRouteDecision,
+	ModelRouter,
+	type ModelTaskKind,
+	type TokenCostInput,
+} from "./runtime/model-router.ts";
+export {
 	AbnormalExitTracker,
 	type AttachedResilience,
 	attachResilienceModule,
@@ -273,10 +442,42 @@ export {
 	computeToolCallFingerprint,
 	DuplicateCallDetector,
 	type DuplicateCallVerdict,
+	executeWithIdempotentRetry,
+	type IdempotentRetryOutcome,
+	type IdempotentRetryParams,
 	isTransientProviderError,
 	type ResilienceOptions,
 	StreamIdleWatchdog,
 } from "./runtime/resilience.ts";
+export {
+	CURRENT_CHUNK_PARAMS_VERSION,
+	CURRENT_SCHEMA_VERSIONS,
+	CURRENT_TOKENIZER_VERSION,
+	checkIndexSignatureCompatibility,
+	checkSchemaVersion,
+	type IndexEmbeddingSignature,
+	type SchemaCheckResult,
+	type SchemaEntityKind,
+	SchemaVersionError,
+} from "./runtime/schema-version.ts";
+export {
+	type AcceptanceCriterion,
+	type AcceptanceCriterionSource,
+	type AcceptanceCriterionStatus,
+	type AcceptanceCriterionVerifyKind,
+	type AttachTaskRunOptions,
+	attachTaskRunModule,
+	generateRunId,
+	isTerminalTaskRunStatus,
+	isValidTaskRunTransition,
+	type TaskRunBudgetUsage,
+	TaskRunManager,
+	type TaskRunRecord,
+	type TaskRunStatus,
+	TaskRunTransitionError,
+	type TaskRunTransitionOptions,
+	TERMINAL_TASK_RUN_STATUSES,
+} from "./runtime/task-run.ts";
 export {
 	type AttachDockerSandboxOptions,
 	attachDockerSandboxTool,
@@ -284,14 +485,61 @@ export {
 	DEFAULT_SANDBOX_IMAGE,
 	type DockerExecRequest,
 	type DockerExecResult,
+	type DockerHostPathStyle,
 	type DockerProcessRunner,
 	type DockerSandboxConfig,
 	DockerSandboxExecutor,
+	detectDockerHostPathStyle,
 	formatDockerExecResult,
 	mapContainerToHostPath,
 	mapHostToContainerPath,
 	toDockerHostPath,
 } from "./sandbox/docker-executor.ts";
+export {
+	type CredentialCipher,
+	type CredentialFilePayload,
+	type CredentialMetadata,
+	type CredentialSource,
+	CredentialStore,
+	CredentialStoreError,
+	createWindowsDpapiCipher,
+	getDefaultCredentialsFilePath,
+	getPiAuthJsonPath,
+	isSecretLikeRef,
+	maskSecretLikeRef,
+	type ResolvedCredential,
+	readPiAuthJsonApiKey,
+	type StoredCredentialEntry,
+	stripCredentialsFromEnv,
+	validateCredentialRef,
+} from "./secrets/credential-store.ts";
+export {
+	type CloudBoundaryFilterResult,
+	type CloudOutboundChannelInfo,
+	describeCloudOutboundChannels,
+	filterHitsForCloudDelivery,
+	isCloudDeniedDocument,
+} from "./security/cloud-boundary.ts";
+export {
+	type AttachEgressGuardOptions,
+	attachEgressGuard,
+	computeShannonEntropy,
+	type EgressAuditEvent,
+	type EgressEvaluationInput,
+	type EgressEvaluationResult,
+	EgressGuard,
+	extractNgramHashes,
+	matchDomainPattern,
+} from "./security/egress-guard.ts";
+export {
+	analyzeHostBashCommand,
+	checkHostCommandPathBoundaries,
+	detectGitBashPath,
+	type GitBashProbeResult,
+	type HostCommandAnalysis,
+	msysToWindowsPath,
+	windowsToMsysPath,
+} from "./security/host-exec-policy.ts";
 export {
 	attachPathGuard,
 	checkFileToolAccess,
@@ -311,6 +559,8 @@ export {
 	RollbackBackupStore,
 	type RollbackGuardOptions,
 	type RollbackResult,
+	SideEffectIdempotencyLedger,
+	type SideEffectIdempotencyRecord,
 	type VerificationIssue,
 	verifyMarkdownFile,
 	verifyWrittenFile,
@@ -330,11 +580,28 @@ export {
 export {
 	type ApprovalDecision,
 	type ApprovalRequest,
+	type ApprovalTicket,
+	type ApprovalTicketBinding,
+	type ApprovalTicketVerification,
+	type AttachHitlOptions,
 	attachHitlTools,
+	computeActionArgsHash,
+	DEFAULT_APPROVAL_POLICY_VERSION,
 	type HitlAuditKind,
 	type HitlAuditRecord,
 	HitlAuditStore,
 } from "./tools/hitl.ts";
+export {
+	attachHostOpsTools,
+	executeClipboardRead,
+	executeClipboardWrite,
+	executeHostGit,
+	executeOpenWithDefaultApp,
+	type HostCommandExecutionResult,
+	type HostCommandRunner,
+	type HostOpsOptions,
+	validateHostGitArgs,
+} from "./tools/host-ops.ts";
 export {
 	attachHtmlReportTool,
 	generateInteractiveHtmlReport,
@@ -349,6 +616,7 @@ export {
 	type AttachMcpProxyOptions,
 	attachMcpProxyTools,
 	LazyMcpProxy,
+	type McpPermissionView,
 	type McpRegistryManifest,
 	type McpServerConnector,
 	type McpServerManifestEntry,
@@ -366,10 +634,26 @@ export {
 	type MonitorWakeupEvent,
 } from "./tools/monitor-shell.ts";
 export {
+	attachToolGovernanceModule,
+	BUILTIN_ASSISTANT_TOOL_METADATA,
+	computeExposedTools,
+	type GovernedToolEntry,
+	TOOL_PROFILE_SETS,
+	ToolGovernanceError,
+	type ToolGovernanceMetadata,
+	ToolGovernanceRegistry,
+	type ToolHealthStatus,
+	type ToolHealthSummary,
+	type ToolRiskLevel,
+	validateToolMetadata,
+} from "./tools/registry-governance.ts";
+export {
 	type AnalyzeVisualInput,
 	attachVisualTool,
 	executeAnalyzeVisual,
+	type MediaLimitCheckResult,
 	type VisualToolOptions,
+	validateVisualMediaInput,
 } from "./tools/visual.ts";
 export {
 	attachWebTools,

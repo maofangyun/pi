@@ -2,10 +2,11 @@
 // <user_profile> token-budget compilation, and tiered draft/branch proposal approval.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { estimateTextTokens } from "../context/token-estimator.ts";
+import { assertNoPlaintextSecrets } from "./secret-guard.ts";
 
 export type ProfileStatus = "active" | "superseded" | "deprecated";
 export type ProfileConfidence = "confirmed" | "inferred";
@@ -181,13 +182,15 @@ export class ProfileStore {
 	 */
 	proposeCardUpdate(rawCard: ProfileCard, options?: { createGitBranch?: boolean }): ProfileUpdateProposal {
 		const card = validateProfileCard(rawCard, `proposal:${rawCard.id}`);
+		const yamlContent = stringifyYaml(card);
+		assertNoPlaintextSecrets(yamlContent, `knowledge/memory/profile/.drafts/${card.id}`);
 		const previousCard = this.getCard(card.id);
 		const draftsDir = join(this.profileDir, ".drafts");
 		mkdirSync(draftsDir, { recursive: true });
 
 		const safeId = sanitizeFilename(card.id);
 		const proposalPath = join(draftsDir, `${safeId}.proposal.yaml`);
-		writeFileSync(proposalPath, stringifyYaml(card), "utf8");
+		writeFileSync(proposalPath, yamlContent, "utf8");
 
 		let branchName: string | undefined;
 		if (options?.createGitBranch && existsSync(join(this.knowledgeDir, ".git"))) {
@@ -215,10 +218,57 @@ export class ProfileStore {
 	/** Persist an explicitly human-approved profile card into knowledge/memory/profile/<id>.yaml. */
 	applyApprovedCard(rawCard: ProfileCard): string {
 		const card = validateProfileCard(rawCard, `approved:${rawCard.id}`);
+		const yamlContent = stringifyYaml(card);
+		assertNoPlaintextSecrets(yamlContent, `knowledge/memory/profile/${card.id}.yaml`);
 		mkdirSync(this.profileDir, { recursive: true });
 		const targetPath = join(this.profileDir, `${sanitizeFilename(card.id)}.yaml`);
-		writeFileSync(targetPath, stringifyYaml(card), "utf8");
+		writeFileSync(targetPath, yamlContent, "utf8");
 		return targetPath;
+	}
+
+	/** Update the value of an existing profile card via /memory edit (enforces SecretGuard). */
+	updateCardValue(id: string, newValue: string): ProfileCard | undefined {
+		const existing = this.getCard(id);
+		if (!existing) return undefined;
+		const updated: ProfileCard = {
+			...existing,
+			value: newValue.trim(),
+			updated_at: new Date().toISOString(),
+		};
+		this.applyApprovedCard(updated);
+		return updated;
+	}
+
+	/** Delete a profile card by ID via /memory delete. */
+	deleteCard(id: string): boolean {
+		if (!existsSync(this.profileDir)) return false;
+		const directPath = join(this.profileDir, `${sanitizeFilename(id)}.yaml`);
+		if (existsSync(directPath)) {
+			rmSync(directPath, { force: true });
+			return true;
+		}
+		const files = readdirSync(this.profileDir).filter(
+			(name) => (name.endsWith(".yaml") || name.endsWith(".yml")) && !name.startsWith("."),
+		);
+		for (const file of files) {
+			const fullPath = join(this.profileDir, file);
+			const parsed: unknown = parseYaml(readFileSync(fullPath, "utf8"));
+			if (Array.isArray(parsed)) {
+				const remaining = parsed.filter((item) => !(isPlainRecord(item) && item.id === id));
+				if (remaining.length !== parsed.length) {
+					if (remaining.length === 0) {
+						rmSync(fullPath, { force: true });
+					} else {
+						writeFileSync(fullPath, stringifyYaml(remaining), "utf8");
+					}
+					return true;
+				}
+			} else if (isPlainRecord(parsed) && parsed.id === id) {
+				rmSync(fullPath, { force: true });
+				return true;
+			}
+		}
+		return false;
 	}
 }
 

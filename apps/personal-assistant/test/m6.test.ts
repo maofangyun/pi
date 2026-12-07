@@ -27,9 +27,13 @@ import {
 	INTERRUPT_PLACEHOLDER_TEXT,
 	PendingEventQueue,
 } from "../src/async/session-async.ts";
+import { attachTaskRecoveryModule, TaskCheckpointStore } from "../src/async/task-recovery.ts";
 import { loadAssistantConfig } from "../src/config.ts";
+import { TodoStore } from "../src/context/todo.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
+import { TaskRunManager } from "../src/runtime/task-run.ts";
 import { DockerSandboxExecutor } from "../src/sandbox/docker-executor.ts";
+import { SideEffectIdempotencyLedger } from "../src/security/rollback-guard.ts";
 import { HitlAuditStore } from "../src/tools/hitl.ts";
 import {
 	attachMonitorShellTool,
@@ -423,5 +427,72 @@ describe("M6 monitor_shell background container monitor", () => {
 		expect(cancelRes.content[0].type === "text" ? cancelRes.content[0].text : "").toContain("已取消后台任务");
 		expect(capturedCallbacks?.cancelled).toBe(true);
 		expect(monitor.getStatus(jobId2)?.status).toBe("cancelled");
+	});
+});
+
+describe("M6 Cross-process TaskRun checkpointing and /runs, /resume recovery (PA-ASY-01, ORC-003)", () => {
+	it("recovers suspended tasks across process restarts and marks lost ephemeral containers as partially_completed", async () => {
+		const runtime = createTestRuntime();
+		const harness1 = createHarness();
+		const todoStore1 = new TodoStore(runtime.workspace.artifactsDir, "sess-rec");
+		todoStore1.rewrite([
+			{ id: "t1", title: "读取原始表格", status: "completed" },
+			{ id: "t2", title: "写入清洗结果", status: "pending" },
+		]);
+		const runMgr1 = new TaskRunManager();
+		const ledger = new SideEffectIdempotencyLedger(join(runtime.workspace.root, ".pi", "idempotency-ledger.jsonl"));
+		let activeContainers: string[] = [];
+
+		attachTaskRecoveryModule(harness1.pi, runtime, {
+			taskRunManager: runMgr1,
+			todoStore: todoStore1,
+			idempotencyLedger: ledger,
+			getActiveEphemeralContainers: () => activeContainers,
+			processPid: 11111,
+		});
+
+		// 1. Recoverable run suspended in waiting_for_approval.
+		const run1 = runMgr1.createRun("sess-rec", "审批后导出报表");
+		runMgr1.transition(run1.runId, "running");
+		ledger.recordCompleted({
+			key: ledger.computeKey(run1.runId, "write", { path: "step1.csv" }, "step-1"),
+			runId: run1.runId,
+			toolName: "write",
+			args: { path: "step1.csv" },
+		});
+		runMgr1.transition(run1.runId, "waiting_for_approval", { reason: "等待覆盖确认" });
+
+		// 2. Unrecoverable run with an active ephemeral container when process 11111 exits.
+		activeContainers = ["pa-bg-job-dead"];
+		const run2 = runMgr1.createRun("sess-rec", "运行临时容器脚本");
+		runMgr1.transition(run2.runId, "running");
+
+		// Simulate fresh restarted process (PID 22222).
+		const harness2 = createHarness();
+		const todoStore2 = new TodoStore(runtime.workspace.artifactsDir, "sess-rec-new");
+		const runMgr2 = new TaskRunManager();
+		attachTaskRecoveryModule(harness2.pi, runtime, {
+			taskRunManager: runMgr2,
+			todoStore: todoStore2,
+			idempotencyLedger: ledger,
+			processPid: 22222,
+		});
+
+		const { ctx, notifications } = createMockCtx({ cwd: runtime.workspace.root });
+		await harness2.runCommand("runs", "", ctx);
+		expect(notifications.some((n) => n.message.includes(run1.runId) && n.message.includes(run2.runId))).toBe(true);
+
+		// Resume recoverable run1 -> restores TaskRun + TODOs.
+		await harness2.runCommand("resume", run1.runId, ctx);
+		expect(runMgr2.getActiveRun()?.runId).toBe(run1.runId);
+		expect(todoStore2.getItems()).toHaveLength(2);
+		expect(notifications.some((n) => n.message.includes("跳过 1 个已完成幂等步骤"))).toBe(true);
+
+		// Resume unrecoverable run2 -> reports container destroyed & converges to partially_completed.
+		const cpStore = new TaskCheckpointStore(join(runtime.workspace.root, ".pi", "task-checkpoints"));
+		const eval2 = cpStore.evaluateRecovery(run2.runId, 22222);
+		expect(eval2.outcome).toBe("unrecoverable");
+		expect(eval2.checkpoint?.run.status).toBe("partially_completed");
+		expect(eval2.message).toContain("临时沙箱容器");
 	});
 });

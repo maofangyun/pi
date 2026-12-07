@@ -24,6 +24,7 @@ import {
 	attachResilienceModule,
 	computeExponentialBackoffMs,
 	computeToolCallFingerprint,
+	executeWithIdempotentRetry,
 	isTransientProviderError,
 } from "../src/runtime/resilience.ts";
 import {
@@ -37,12 +38,15 @@ import {
 	mapHostToContainerPath,
 	toDockerHostPath,
 } from "../src/sandbox/docker-executor.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { SideEffectIdempotencyLedger } from "../src/security/rollback-guard.ts";
 import { HitlAuditStore } from "../src/tools/hitl.ts";
 import {
 	attachHtmlReportTool,
 	generateInteractiveHtmlReport,
 	validateInteractiveHtmlReport,
 } from "../src/tools/html-report.ts";
+import { ToolGovernanceRegistry } from "../src/tools/registry-governance.ts";
 import { initWorkspace } from "../src/workspace.ts";
 
 const tempDirs: string[] = [];
@@ -451,8 +455,14 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 		const runtime = createTestRuntime();
 
 		// Failure case: missing DEEPSEEK_API_KEY, Ollama down, Docker down.
+		const emptyCreds = new CredentialStore({
+			filePath: join(runtime.workspace.root, "empty-creds.dat"),
+			cipher: { encrypt: (s) => s, decrypt: (s) => s },
+		});
 		const failingReport = await runDoctorChecks(runtime, {
 			env: {},
+			credentialStore: emptyCreds,
+			authJsonPath: join(runtime.workspace.root, "no-auth.json"),
 			ollamaClient: {
 				embed: async () => [],
 				rerank: async () => [],
@@ -524,5 +534,73 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 		expect(existsSync(draft.targetSkillMdPath)).toBe(true);
 		expect(existsSync(draft.targetScriptPath)).toBe(true);
 		expect(readFileSync(draft.targetScriptPath, "utf8")).toContain('print("cleaned")');
+	});
+
+	it("blocks plaintext secrets in HTML reports, checks tool health in /doctor, and prevents duplicate retries", async () => {
+		const runtime = createTestRuntime();
+		const leakyHtml = generateInteractiveHtmlReport({
+			title: "含密钥泄露报告",
+			methodologyNotes: ["使用的密钥为 sk-live1234567890abcdef1234"],
+		});
+		const validation = validateInteractiveHtmlReport(leakyHtml);
+		expect(validation.ok).toBe(false);
+		expect(validation.errors.some((e) => e.includes("SEC-008"))).toBe(true);
+
+		// /doctor reports unhealthy tools from ToolGovernanceRegistry.
+		const gov = new ToolGovernanceRegistry();
+		gov.registerBuiltins();
+		gov.recordExecution("web_search", false, "503");
+		gov.recordExecution("web_search", false, "503");
+		gov.recordExecution("web_search", false, "503");
+		const docReport = await runDoctorChecks(runtime, {
+			env: { DEEPSEEK_API_KEY: "ds-live" },
+			ollamaClient: {
+				embed: async () => [],
+				rerank: async () => [],
+				healthCheck: async () => ({
+					reachable: true,
+					baseUrl: "http://127.0.0.1:11434",
+					installedModels: ["bge-m3", "bge-reranker-v2-m3", "qwen2.5:3b"],
+					missingModels: [],
+				}),
+			},
+			dockerProbe: () => ({ daemonRunning: true, imageExists: true }),
+			toolGovernance: gov,
+		});
+		expect(docReport.items.find((i) => i.id === "tools_health")?.status).toBe("fail");
+		expect(docReport.overallOk).toBe(false);
+
+		// executeWithIdempotentRetry retries transient 503 and skips duplicate re-run once completed.
+		const ledger = new SideEffectIdempotencyLedger(join(runtime.workspace.root, ".pi", "idempotency-ledger.jsonl"));
+		let executions = 0;
+		const first = await executeWithIdempotentRetry({
+			runId: "run-retry-1",
+			toolName: "write",
+			args: { path: "out.csv" },
+			idempotencyKey: "k1",
+			ledger,
+			baseDelayMs: 1,
+			run: async () => {
+				executions += 1;
+				if (executions === 1) throw new Error("503 Service Unavailable");
+				return "done";
+			},
+		});
+		expect(first.skippedDuplicate).toBe(false);
+		expect(executions).toBe(2);
+
+		const second = await executeWithIdempotentRetry({
+			runId: "run-retry-1",
+			toolName: "write",
+			args: { path: "out.csv" },
+			idempotencyKey: "k1",
+			ledger,
+			run: async () => {
+				executions += 1;
+				return "should-not-run";
+			},
+		});
+		expect(second.skippedDuplicate).toBe(true);
+		expect(executions).toBe(2);
 	});
 });

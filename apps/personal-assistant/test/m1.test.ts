@@ -10,11 +10,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildPiLaunchArgs, parseAssistantCliArgs } from "../src/cli-args.ts";
 import {
 	AssistantConfigError,
+	DEFAULT_BUDGET_CONFIG,
 	DEFAULT_FEATURE_FLAGS,
 	DEFAULT_MAIN_MODEL_CONFIG,
+	DEFAULT_MEDIA_LIMITS_CONFIG,
+	DEFAULT_RETENTION_CONFIG,
 	loadAssistantConfig,
 } from "../src/config.ts";
 import { attachAssistantExtension, formatAssistantStatus, registerDeepSeekCompatIfNeeded } from "../src/extension.ts";
+import { TaskRunManager, TaskRunTransitionError } from "../src/runtime/task-run.ts";
 import { initWorkspace, resolveWorkspacePaths } from "../src/workspace.ts";
 
 const tempDirs: string[] = [];
@@ -346,5 +350,62 @@ describe("M1 CLI parsing and pi launch argument routing", () => {
 			"--no-session",
 			"--no-skills",
 		]);
+	});
+});
+
+describe("M1 TaskRun state machine & extended governance config (PA-RUN-01)", () => {
+	it("loads budget, retention, and mediaLimits defaults and custom overrides", () => {
+		const root = createTempDir("pa-cfg-ext-");
+		const cfgPath = join(root, "assistant.config.json");
+		writeFileSync(
+			cfgPath,
+			JSON.stringify({
+				workspace: { workspaceDir: "./ws" },
+				budget: { maxTurnsPerTask: 10, maxToolCallsPerTask: 30 },
+				retention: { artifactsDays: 7, tracesDays: 45 },
+				mediaLimits: { maxFileSizeBytes: 2_000_000, maxPdfPagesPerCall: 3 },
+			}),
+			"utf8",
+		);
+
+		const cfg = loadAssistantConfig({ configPath: cfgPath, cwd: root, env: {} });
+		expect(cfg.budget.maxTurnsPerTask).toBe(10);
+		expect(cfg.budget.maxToolCallsPerTask).toBe(30);
+		expect(cfg.budget.maxDurationMs).toBe(DEFAULT_BUDGET_CONFIG.maxDurationMs);
+		expect(cfg.retention.artifactsDays).toBe(7);
+		expect(cfg.retention.backupsDays).toBe(DEFAULT_RETENTION_CONFIG.backupsDays);
+		expect(cfg.retention.tracesDays).toBe(45);
+		expect(cfg.mediaLimits.maxFileSizeBytes).toBe(2_000_000);
+		expect(cfg.mediaLimits.maxPdfPagesPerCall).toBe(3);
+		expect(cfg.mediaLimits.allowPdf).toBe(DEFAULT_MEDIA_LIMITS_CONFIG.allowPdf);
+	});
+
+	it("enforces valid TaskRun transitions and forbids marking unfinished runs as completed", () => {
+		const mgr = new TaskRunManager();
+		const run = mgr.createRun("sess-1", "清洗月度报表并产出 HTML");
+		expect(run.runId).toMatch(/^run-/);
+		expect(run.status).toBe("queued");
+
+		// Illegal direct jump queued -> completed must throw.
+		expect(() => mgr.transition(run.runId, "completed")).toThrowError(TaskRunTransitionError);
+
+		mgr.transition(run.runId, "planning");
+		expect(run.planVersion).toBe(2);
+		mgr.transition(run.runId, "running");
+		mgr.transition(run.runId, "waiting_for_approval", { reason: "等待高危操作确认" });
+		mgr.transition(run.runId, "running", { reason: "人工已批准" });
+
+		// Unfinished critical steps cannot be marked completed (PLN-006).
+		expect(() =>
+			mgr.transition(run.runId, "completed", { unfinishedCriticalSteps: 2, deliverySatisfied: false }),
+		).toThrowError(TaskRunTransitionError);
+
+		// Must converge honestly to partially_completed.
+		mgr.transition(run.runId, "partially_completed", { reason: "缺少原始数据列，已完成前置清洗" });
+		expect(run.status).toBe("partially_completed");
+		expect(run.endedAt).toBeDefined();
+
+		// Terminal states reject further transitions.
+		expect(() => mgr.transition(run.runId, "running")).toThrowError(TaskRunTransitionError);
 	});
 });

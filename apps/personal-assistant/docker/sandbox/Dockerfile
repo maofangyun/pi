@@ -14,6 +14,10 @@ RUN pip install --no-cache-dir \
     pandas \
     openpyxl \
     pymupdf \
+    python-docx \
+    python-pptx \
+    ebooklib \
+    trafilatura \
     duckdb \
     sympy \
     matplotlib \

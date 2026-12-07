@@ -5,6 +5,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantRuntime } from "../extension.ts";
+import type { TaskRunRecord, TaskRunStatus } from "../runtime/task-run.ts";
 import type { TodoStore } from "./todo.ts";
 
 export interface ToolStatsEntry {
@@ -22,6 +23,13 @@ export interface KnowledgeGitSummary {
 export interface AgentStatusInput {
 	now: Date;
 	lastUserInteractionAt: Date | undefined;
+	taskRun?: {
+		runId: string;
+		status: TaskRunStatus;
+		tainted?: boolean;
+		taintedSources?: string[];
+		unmetCriteriaCount?: number;
+	};
 	cwd: string;
 	platform: string;
 	shell: string;
@@ -100,9 +108,13 @@ export function buildAgentStatusBlock(input: AgentStatusInput): string {
 		}
 	}
 
+	const runLine = input.taskRun
+		? `run_id: ${input.taskRun.runId} | run_status: ${input.taskRun.status}${input.taskRun.tainted ? ` | tainted: YES(${(input.taskRun.taintedSources ?? []).slice(0, 2).join(",") || "external"})` : ""}${typeof input.taskRun.unmetCriteriaCount === "number" && input.taskRun.unmetCriteriaCount > 0 ? ` | unmet_criteria: ${input.taskRun.unmetCriteriaCount}` : ""}`
+		: "run_id: none | run_status: idle";
+
 	const sections = [
 		AGENT_STATUS_OPEN_TAG,
-		`time: ${formatLocalDateTime(input.now)} | since_last_user_input: ${elapsed}`,
+		`time: ${formatLocalDateTime(input.now)} | since_last_user_input: ${elapsed} | ${runLine}`,
 		`env: cwd=${input.cwd.replace(/\\/g, "/")} | os=${input.platform} | shell=${input.shell} | docker_sandbox=${input.dockerSandboxEnabled ? "on" : "off"}`,
 		`knowledge_git: ${gitInfo}`,
 		`tool_calls: ${toolSummaryLines.join(" ")}`,
@@ -173,6 +185,7 @@ export function attachStatusBarModule(
 	runtime: AssistantRuntime,
 	todoStore: TodoStore,
 	nowFn: () => Date = () => new Date(),
+	getActiveTaskRun?: () => TaskRunRecord | undefined,
 ): ToolStatsTracker {
 	const tracker = new ToolStatsTracker();
 	let lastUserInteractionAt: Date | undefined;
@@ -199,9 +212,24 @@ export function attachStatusBarModule(
 		}
 		const baseMessages = event.messages.filter((msg) => !isAgentStatusMessage(msg));
 		const now = nowFn();
+		const activeRun = getActiveTaskRun?.();
+		const unmetCriteriaCount = activeRun
+			? activeRun.acceptanceCriteria.filter(
+					(c) => c.status !== "satisfied" || (c.verify === "code" && !c.verificationEvidence?.trim()),
+				).length
+			: 0;
 		const statusText = buildAgentStatusBlock({
 			now,
 			lastUserInteractionAt,
+			taskRun: activeRun
+				? {
+						runId: activeRun.runId,
+						status: activeRun.status,
+						tainted: activeRun.tainted,
+						taintedSources: activeRun.taintedSources,
+						unmetCriteriaCount,
+					}
+				: undefined,
 			cwd: ctx.cwd,
 			platform: process.platform,
 			shell: detectShellName(),

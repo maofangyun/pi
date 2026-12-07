@@ -42,6 +42,7 @@ export function buildAssistantSystemPromptPreamble(): string {
 		"<working_discipline>",
 		"- 遇到模糊且高影响的需求（如批量覆盖、结构重组、多口径统计），先用 1-3 个简短问题向用户澄清后再执行。",
 		"- 遇到低风险但略有歧义的任务，先简要说明你的默认假设再推进。",
+		"- 作答时必须显式区分三类信息：有出处支撑的事实（附文件路径/章节/页码/URL）、基于证据的模型推断，以及证据不足或来源冲突时的未验证假设（严禁将猜测包装为确定事实）。",
 		"- 涉及多步任务时，主动使用 `todo` 工具维护可见的任务进度清单。",
 		"- 涉及数值统计、金额/日期计算、批量清洗时，通过脚本运行并断言验证，严禁心算或手工抄写大表格。",
 		"- 领域操作规程（SOP）统一通过按需加载对应的 Agent Skill 执行，避免臆造规范。",
@@ -130,22 +131,41 @@ export function formatPromptSnapshotMarkdown(snapshot: PromptSnapshot): string {
 	].join("\n");
 }
 
+export interface AttachSystemPromptOptions {
+	/** Optional memory control predicate; when false, <user_profile> is not injected. */
+	isMemoryEnabled?: (sessionId?: string) => boolean;
+}
+
 /** Attach static system prompt injection (frozen per session for KV Cache stability) and /snapshot-prompt. */
-export function attachSystemPromptModule(pi: ExtensionAPI, runtime: AssistantRuntime): void {
+export function attachSystemPromptModule(
+	pi: ExtensionAPI,
+	runtime: AssistantRuntime,
+	options: AttachSystemPromptOptions = {},
+): void {
 	const staticPreamble = buildAssistantSystemPromptPreamble();
 	let frozenUserProfile: string | undefined;
 
-	const refreshFrozenProfile = () => {
+	const refreshFrozenProfile = (sessionId?: string) => {
+		if (options.isMemoryEnabled && !options.isMemoryEnabled(sessionId)) {
+			frozenUserProfile = "";
+			return;
+		}
 		frozenUserProfile = compileStaticUserProfile(runtime.workspace.profileDir);
 	};
 
-	pi.on("session_start", () => {
-		refreshFrozenProfile();
+	pi.on("session_start", (_event, ctx) => {
+		refreshFrozenProfile(ctx.sessionManager.getSessionId());
 	});
 
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (options.isMemoryEnabled && !options.isMemoryEnabled(sessionId)) {
+			event.systemPromptOptions.customPrompt = staticPreamble;
+			delete event.systemPromptOptions.sections.user_profile;
+			return;
+		}
 		if (frozenUserProfile === undefined) {
-			refreshFrozenProfile();
+			refreshFrozenProfile(sessionId);
 		}
 		event.systemPromptOptions.customPrompt = staticPreamble;
 		if (frozenUserProfile && frozenUserProfile.length > 0) {

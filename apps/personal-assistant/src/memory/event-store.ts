@@ -1,14 +1,18 @@
 // Layer 2 memory store: ADD-only monthly episodic event log (knowledge/memory/events/YYYY-MM.jsonl)
 // with supersedes chain resolution and normal-shutdown automatic extraction.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { extractSourceIndex } from "../context/compaction.ts";
 import type { TodoItem } from "../context/todo.ts";
 import type { AssistantRuntime } from "../extension.ts";
+import { appendJsonlAtomic } from "../runtime/file-lock.ts";
+import { CURRENT_SCHEMA_VERSIONS } from "../runtime/schema-version.ts";
+import { assertNoPlaintextSecrets, redactSecretsInValue } from "./secret-guard.ts";
 
 export interface MemoryEvent {
+	schema_version?: number;
 	id: string;
 	session_id: string;
 	timestamp: string;
@@ -37,6 +41,8 @@ export interface AnnotatedMemoryEvent {
 export interface AttachMemoryEventOptions {
 	/** Guard callback (wired by M5 resilience) that returns true on abnormal/error shutdowns. */
 	isAbnormalShutdown?: () => boolean;
+	/** Guard callback (wired by /memory off) returning false when memory recording is disabled. */
+	isMemoryEnabled?: (sessionId: string) => boolean;
 	/** Optional callback to obtain current session TODOs for open_items extraction. */
 	getTodos?: () => TodoItem[];
 	/** Optional callback invoked after an event is appended (e.g. incremental index update). */
@@ -79,7 +85,11 @@ export function validateMemoryEvent(raw: unknown, sourceLabel = "memory event"):
 	const rawPrefix = typeof raw.context_prefix === "string" ? raw.context_prefix.trim() : "";
 	const context_prefix = rawPrefix.length > 0 ? rawPrefix : buildEventContextPrefix(datePart, topic, entities);
 
+	const schema_version =
+		typeof raw.schema_version === "number" && Number.isInteger(raw.schema_version) ? raw.schema_version : undefined;
+
 	return {
+		...(schema_version !== undefined ? { schema_version } : {}),
 		id,
 		session_id,
 		timestamp,
@@ -152,11 +162,16 @@ export class EventStore {
 		event: MemoryEvent;
 		filePath: string;
 	} {
-		const validated = validateMemoryEvent(event);
+		const validated: MemoryEvent = {
+			schema_version: event.schema_version ?? CURRENT_SCHEMA_VERSIONS.events,
+			...validateMemoryEvent(event),
+		};
+		const serialized = JSON.stringify(validated);
+		assertNoPlaintextSecrets(serialized, "knowledge/memory/events/");
 		mkdirSync(this.eventsDir, { recursive: true });
 		const monthKey = formatMonthKey(validated.timestamp);
 		const filePath = join(this.eventsDir, `${monthKey}.jsonl`);
-		appendFileSync(filePath, `${JSON.stringify(validated)}\n`, "utf8");
+		appendJsonlAtomic(filePath, validated);
 		return { event: validated, filePath };
 	}
 
@@ -294,11 +309,15 @@ export function attachMemoryEventModule(
 		if (options.isAbnormalShutdown?.()) {
 			return;
 		}
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (options.isMemoryEnabled && !options.isMemoryEnabled(sessionId)) {
+			return;
+		}
 		const entries = ctx.sessionManager.getBranch();
 		if (entries.length === 0) return;
 
 		const draft = extractSessionEventDraft({
-			sessionId: ctx.sessionManager.getSessionId(),
+			sessionId,
 			sessionFile: ctx.sessionManager.getSessionFile(),
 			entries,
 			todos: options.getTodos?.(),
@@ -306,7 +325,9 @@ export function attachMemoryEventModule(
 		});
 		if (!draft) return;
 
-		const { event, filePath } = store.append(draft);
+		// Redact any accidental secrets from auto-extracted session summaries before appending.
+		const sanitized = redactSecretsInValue(draft).value;
+		const { event, filePath } = store.append(sanitized);
 		await options.onEventAppended?.(event, filePath);
 	});
 

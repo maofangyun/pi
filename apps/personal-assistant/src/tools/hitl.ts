@@ -1,18 +1,53 @@
 // Human-in-the-loop tools (request_human_approval, request_human_input) and audit log persistence
 // for Chapter 9 offline evolution learning.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { AssistantRuntime } from "../extension.ts";
+import { appendJsonlAtomic } from "../runtime/file-lock.ts";
+import { canonicalizeArgs } from "../runtime/resilience.ts";
+import { CURRENT_SCHEMA_VERSIONS } from "../runtime/schema-version.ts";
 
-export type HitlAuditKind = "approval" | "input" | "security_confirm";
+export const DEFAULT_APPROVAL_POLICY_VERSION = "pa-sec-policy-v1";
+
+export type HitlAuditKind = "approval" | "input" | "security_confirm" | "mcp_revoke";
+
+export interface ApprovalTicket {
+	approvalId: string;
+	runId: string;
+	policyVersion: string;
+	tool: string;
+	canonicalArgsHash: string;
+	targetScope: string;
+	decision: "approved" | "rejected";
+	approver: string;
+	reason?: string;
+	decidedAt: string;
+}
+
+export interface ApprovalTicketBinding {
+	tool: string;
+	args: Record<string, unknown>;
+	targetScope: string;
+	runId?: string;
+}
+
+export type ApprovalTicketVerification = { valid: true; ticket: ApprovalTicket } | { valid: false; reason: string };
 
 export interface HitlAuditRecord {
+	schema_version?: number;
 	id: string;
 	timestamp: string;
 	sessionId: string;
+	runId?: string;
+	policyVersion?: string;
+	tool?: string;
+	canonicalArgsHash?: string;
+	targetScope?: string;
+	approver?: string;
 	kind: HitlAuditKind;
 	actionSummary: string;
 	approved?: boolean;
@@ -25,6 +60,12 @@ export interface HitlAuditRecord {
 
 export interface ApprovalRequest {
 	sessionId: string;
+	runId?: string;
+	policyVersion?: string;
+	tool?: string;
+	args?: Record<string, unknown>;
+	targetScope?: string;
+	approver?: string;
 	kind?: HitlAuditKind;
 	actionSummary: string;
 	riskLevel?: "low" | "medium" | "high";
@@ -37,6 +78,18 @@ export interface ApprovalDecision {
 	approved: boolean;
 	reason?: string;
 	auditId: string;
+	ticket?: ApprovalTicket;
+}
+
+/** Compute deterministic SHA-256 binding hash for { tool, canonicalArgs, targetScope }. */
+export function computeActionArgsHash(tool: string, args: Record<string, unknown>, targetScope: string): string {
+	return createHash("sha256")
+		.update(tool)
+		.update("\0")
+		.update(canonicalizeArgs(args))
+		.update("\0")
+		.update(targetScope.replace(/\\/g, "/"))
+		.digest("hex");
 }
 
 const APPROVE_LABEL = "批准执行 (Approve)";
@@ -56,7 +109,7 @@ const RequestHumanInputParams = Type.Object({
 	placeholder: Type.Optional(Type.String({ description: "文本输入提示占位符" })),
 });
 
-/** Append-only audit log for human approval/rejection decisions and reasons (consumed by M9 /evolve). */
+/** Append-only audit log for human approval/rejection decisions, parameter-bound tickets, and runId audit trails. */
 export class HitlAuditStore {
 	private readonly auditFilePath: string;
 	private counter = 0;
@@ -70,9 +123,16 @@ export class HitlAuditStore {
 		mkdirSync(join(this.auditFilePath, ".."), { recursive: true });
 		this.counter += 1;
 		const full: HitlAuditRecord = {
+			schema_version: CURRENT_SCHEMA_VERSIONS.approval,
 			id: `hitl-${Date.now()}-${this.counter}`,
 			timestamp: entry.timestamp ?? new Date().toISOString(),
 			sessionId: entry.sessionId,
+			runId: entry.runId,
+			policyVersion: entry.policyVersion,
+			tool: entry.tool,
+			canonicalArgsHash: entry.canonicalArgsHash,
+			targetScope: entry.targetScope,
+			approver: entry.approver,
 			kind: entry.kind,
 			actionSummary: entry.actionSummary,
 			approved: entry.approved,
@@ -82,7 +142,7 @@ export class HitlAuditStore {
 			affectedPaths: entry.affectedPaths,
 			commandPreview: entry.commandPreview,
 		};
-		appendFileSync(this.auditFilePath, `${JSON.stringify(full)}\n`, "utf8");
+		appendJsonlAtomic(this.auditFilePath, full);
 		return full;
 	}
 
@@ -103,14 +163,79 @@ export class HitlAuditStore {
 		return records;
 	}
 
-	/** Execute an interactive two-stage confirmation dialog (fail-closed when non-interactive) and audit the outcome. */
+	/** Query all HITL approval/audit entries associated with a specific runId. */
+	findByRunId(runId: string): HitlAuditRecord[] {
+		return this.readAll().filter((rec) => rec.runId === runId);
+	}
+
+	/** Verify that an approval ticket exists, was approved, and still matches exact { tool, args, targetScope }. */
+	verifyApprovalTicket(approvalId: string, binding: ApprovalTicketBinding): ApprovalTicketVerification {
+		const record = this.readAll().find((rec) => rec.id === approvalId);
+		if (!record) {
+			return { valid: false, reason: `未找到审批票据 "${approvalId}"，必须重新发起人工审批。` };
+		}
+		if (record.approved !== true) {
+			return { valid: false, reason: `审批票据 "${approvalId}" 未获批准，禁止执行。` };
+		}
+		if (!record.tool || !record.canonicalArgsHash || !record.targetScope) {
+			return { valid: false, reason: `审批票据 "${approvalId}" 缺少动作参数绑定快照，已失效。` };
+		}
+		if (binding.runId && record.runId && record.runId !== binding.runId) {
+			return {
+				valid: false,
+				reason: `审批票据 "${approvalId}" 绑定于 runId=${record.runId}，不能跨运行复用至 ${binding.runId}。`,
+			};
+		}
+
+		const expectedHash = computeActionArgsHash(binding.tool, binding.args, binding.targetScope);
+		if (record.tool !== binding.tool || record.canonicalArgsHash !== expectedHash) {
+			return {
+				valid: false,
+				reason: `参数绑定校验失败：执行动作或参数已发生变更（审批票据 ${approvalId} 已自动失效），必须重新审批。`,
+			};
+		}
+
+		const ticket: ApprovalTicket = {
+			approvalId: record.id,
+			runId: record.runId ?? "",
+			policyVersion: record.policyVersion ?? DEFAULT_APPROVAL_POLICY_VERSION,
+			tool: record.tool,
+			canonicalArgsHash: record.canonicalArgsHash,
+			targetScope: record.targetScope,
+			decision: "approved",
+			approver: record.approver ?? "local-user",
+			reason: record.reason,
+			decidedAt: record.timestamp,
+		};
+		return { valid: true, ticket };
+	}
+
+	/** Execute an interactive two-stage confirmation dialog (fail-closed when non-interactive) and issue bound ticket. */
 	async promptForApproval(
 		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 		req: ApprovalRequest,
 	): Promise<ApprovalDecision> {
+		const runId = req.runId ?? "run-untracked";
+		const policyVersion = req.policyVersion ?? DEFAULT_APPROVAL_POLICY_VERSION;
+		const approver = req.approver ?? "local-user";
+		const tool = req.tool ?? "manual_action";
+		const targetScope = req.targetScope ?? req.affectedPaths?.join(",") ?? "workspace";
+		const boundArgs: Record<string, unknown> = req.args ?? {
+			actionSummary: req.actionSummary,
+			commandPreview: req.commandPreview ?? null,
+			affectedPaths: req.affectedPaths ?? [],
+		};
+		const canonicalArgsHash = computeActionArgsHash(tool, boundArgs, targetScope);
+
 		if (!ctx.hasUI) {
 			const audit = this.record({
 				sessionId: req.sessionId,
+				runId,
+				policyVersion,
+				tool,
+				canonicalArgsHash,
+				targetScope,
+				approver,
 				kind: req.kind ?? "approval",
 				actionSummary: req.actionSummary,
 				approved: false,
@@ -119,7 +244,23 @@ export class HitlAuditStore {
 				affectedPaths: req.affectedPaths,
 				commandPreview: req.commandPreview,
 			});
-			return { approved: false, reason: audit.reason, auditId: audit.id };
+			return {
+				approved: false,
+				reason: audit.reason,
+				auditId: audit.id,
+				ticket: {
+					approvalId: audit.id,
+					runId,
+					policyVersion,
+					tool,
+					canonicalArgsHash,
+					targetScope,
+					decision: "rejected",
+					approver,
+					reason: audit.reason,
+					decidedAt: audit.timestamp,
+				},
+			};
 		}
 
 		const titleLines = [`[需要人工确认 | 风险=${req.riskLevel ?? "high"}] ${req.actionSummary}`];
@@ -144,6 +285,12 @@ export class HitlAuditStore {
 
 		const audit = this.record({
 			sessionId: req.sessionId,
+			runId,
+			policyVersion,
+			tool,
+			canonicalArgsHash,
+			targetScope,
+			approver,
 			kind: req.kind ?? "approval",
 			actionSummary: req.actionSummary,
 			approved,
@@ -153,7 +300,20 @@ export class HitlAuditStore {
 			commandPreview: req.commandPreview,
 		});
 
-		return { approved, reason, auditId: audit.id };
+		const ticket: ApprovalTicket = {
+			approvalId: audit.id,
+			runId,
+			policyVersion,
+			tool,
+			canonicalArgsHash,
+			targetScope,
+			decision: approved ? "approved" : "rejected",
+			approver,
+			reason,
+			decidedAt: audit.timestamp,
+		};
+
+		return { approved, reason, auditId: audit.id, ticket };
 	}
 
 	/** Path of the HITL audit JSONL file. */
@@ -162,27 +322,46 @@ export class HitlAuditStore {
 	}
 }
 
+export interface AttachHitlOptions {
+	getActiveRunId?: () => string | undefined;
+	onWaitStateChange?: (state: "waiting_for_approval" | "waiting_for_input" | "running", reason: string) => void;
+}
+
 /** Register request_human_approval and request_human_input tools onto pi's ExtensionAPI. */
-export function attachHitlTools(pi: ExtensionAPI, runtime: AssistantRuntime): HitlAuditStore {
+export function attachHitlTools(
+	pi: ExtensionAPI,
+	runtime: AssistantRuntime,
+	options: AttachHitlOptions = {},
+): HitlAuditStore {
 	const auditStore = new HitlAuditStore(runtime.workspace.feedbackDir);
 
 	pi.registerTool({
 		name: "request_human_approval",
 		label: "Request Human Approval",
 		description:
-			"对高风险、不可逆或越界操作发起两段式人工确认（展示命令、受影响文件与 diff 预览），批准或拒绝理由自动记入审计日志。",
-		promptSnippet: "对不可逆或高风险操作暂停请求人工两段式批准并记录理由",
+			"对高风险、不可逆或越界操作发起两段式人工确认（展示命令、受影响文件与 diff 预览），生成参数绑定审批票据并按 runId 记入审计日志。",
+		promptSnippet: "对不可逆或高风险操作暂停请求人工两段式批准并记录参数绑定审批票据",
 		parameters: RequestHumanApprovalParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			options.onWaitStateChange?.("waiting_for_approval", params.action_summary);
 			const decision = await auditStore.promptForApproval(ctx, {
 				sessionId: ctx.sessionManager.getSessionId(),
+				runId: options.getActiveRunId?.(),
 				kind: "approval",
+				tool: "request_human_approval",
+				args: {
+					action_summary: params.action_summary,
+					affected_paths: params.affected_paths ?? [],
+					command_preview: params.command_preview ?? null,
+				},
+				targetScope: params.affected_paths?.join(",") ?? ctx.cwd,
 				actionSummary: params.action_summary,
 				riskLevel: params.risk_level ?? "high",
 				affectedPaths: params.affected_paths,
 				commandPreview: params.command_preview,
 				diffPreview: params.diff_preview,
 			});
+			options.onWaitStateChange?.("running", decision.approved ? "人工已批准" : "人工已拒绝");
 
 			const text = decision.approved
 				? `用户已批准该操作（audit_id=${decision.auditId}）。`
@@ -202,14 +381,17 @@ export function attachHitlTools(pi: ExtensionAPI, runtime: AssistantRuntime): Hi
 		promptSnippet: "遇到关键歧义时暂停向用户收集明确选择或补充输入",
 		parameters: RequestHumanInputParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			options.onWaitStateChange?.("waiting_for_input", params.question);
 			if (!ctx.hasUI) {
 				const audit = auditStore.record({
 					sessionId: ctx.sessionManager.getSessionId(),
+					runId: options.getActiveRunId?.(),
 					kind: "input",
 					actionSummary: params.question,
 					response: undefined,
 					reason: "非交互模式无法收集人工输入",
 				});
+				options.onWaitStateChange?.("running", "非交互模式返回");
 				return {
 					content: [{ type: "text", text: `非交互模式无法向用户提问（audit_id=${audit.id}）。` }],
 					details: { answered: false, auditId: audit.id },
@@ -223,10 +405,12 @@ export function attachHitlTools(pi: ExtensionAPI, runtime: AssistantRuntime): Hi
 
 			const audit = auditStore.record({
 				sessionId: ctx.sessionManager.getSessionId(),
+				runId: options.getActiveRunId?.(),
 				kind: "input",
 				actionSummary: params.question,
 				response: answer,
 			});
+			options.onWaitStateChange?.("running", "已收到用户输入");
 
 			return {
 				content: [

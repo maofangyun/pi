@@ -2,14 +2,19 @@
 // local Ollama + 3 models, Docker engine + sandbox image, knowledge Git state, and RAG index integrity.
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { assertConfigHasNoPlaintextKeys } from "../config.ts";
 import { readKnowledgeGitSummary } from "../context/status-bar.ts";
 import type { AssistantRuntime } from "../extension.ts";
 import { HybridIndexStore } from "../rag/index-store.ts";
 import { OllamaClient, type RagModelClient } from "../rag/ollama-client.ts";
 import { DEFAULT_SANDBOX_IMAGE } from "../sandbox/docker-executor.ts";
+import { CredentialStore } from "../secrets/credential-store.ts";
+import { describeCloudOutboundChannels } from "../security/cloud-boundary.ts";
+import { detectGitBashPath, type GitBashProbeResult } from "../security/host-exec-policy.ts";
+import { ToolGovernanceRegistry } from "../tools/registry-governance.ts";
 
 export type DoctorStatus = "ok" | "warn" | "fail" | "unconfigured";
 
@@ -34,6 +39,10 @@ export interface RunDoctorOptions {
 	ollamaClient?: RagModelClient;
 	dockerProbe?: () => { daemonRunning: boolean; imageExists: boolean; error?: string };
 	sandboxImage?: string;
+	toolGovernance?: ToolGovernanceRegistry;
+	credentialStore?: CredentialStore;
+	authJsonPath?: string;
+	gitBashProbe?: () => GitBashProbeResult;
 }
 
 /** Run the deterministic environment health checklist across all assistant subsystems. */
@@ -45,16 +54,24 @@ export async function runDoctorChecks(
 	const { config, workspace } = runtime;
 	const items: DoctorCheckItem[] = [];
 
-	// 1. DeepSeek Main Model API
+	// 1. DeepSeek Main Model API (DPAPI -> env -> ~/.pi/agent/auth.json)
+	const credentialStore = options.credentialStore ?? runtime.credentialStore ?? new CredentialStore();
 	const mainKeyEnv = config.models.main.apiKeyEnv;
-	const mainKey = env[mainKeyEnv]?.trim();
+	const resolvedMain = credentialStore.resolveWithSource({
+		credentialRef: config.models.main.credentialRef,
+		fallbackEnvVar: mainKeyEnv,
+		provider: config.models.main.provider,
+		env,
+		authJsonPath: options.authJsonPath,
+	});
+	const mainKey = resolvedMain?.value;
 	if (!mainKey) {
 		items.push({
 			id: "deepseek",
 			name: `主模型 API (${config.models.main.provider}/${config.models.main.model})`,
 			status: "fail",
-			detail: `环境变量 ${mainKeyEnv} 未设置`,
-			fixHint: `在终端或系统环境变量中配置 ${mainKeyEnv}`,
+			detail: `凭据未设置（credentialRef=${config.models.main.credentialRef ?? "无"}, env=${mainKeyEnv}, ~/.pi/agent/auth.json:${config.models.main.provider}）`,
+			fixHint: `运行 /credentials set ${config.models.main.credentialRef ?? "pi-assistant/deepseek"}、设置环境变量 ${mainKeyEnv}，或在 ~/.pi/agent/auth.json 配置 ${config.models.main.provider}`,
 		});
 	} else if (options.checkDeepSeekLive) {
 		const live = await probeOpenAiCompatibleEndpoint(
@@ -66,7 +83,9 @@ export async function runDoctorChecks(
 			id: "deepseek",
 			name: `主模型 API (${config.models.main.provider}/${config.models.main.model})`,
 			status: live.ok ? "ok" : "fail",
-			detail: live.ok ? `已连通 (${live.detail})` : `连通测试失败：${live.detail}`,
+			detail: live.ok
+				? `已连通 (${live.detail}，来源：${resolvedMain.detail})`
+				: `连通测试失败（来源：${resolvedMain.detail}）：${live.detail}`,
 			fixHint: live.ok ? undefined : "请检查网络代理、baseUrl 或 API Key 有效性",
 		});
 	} else {
@@ -74,15 +93,29 @@ export async function runDoctorChecks(
 			id: "deepseek",
 			name: `主模型 API (${config.models.main.provider}/${config.models.main.model})`,
 			status: "ok",
-			detail: `已检测到 ${mainKeyEnv}（thinking=${config.models.main.thinking}）`,
+			detail: `已检测到凭据（来源：${resolvedMain.detail}，thinking=${config.models.main.thinking}）`,
 		});
 	}
 
 	// 2. Optional Cloud Providers (vision, judge, search — explicitly allowed to stay unconfigured)
 	items.push(
-		checkOptionalProvider("vision", "云端视觉 API (analyze_visual)", config.models.vision, env),
-		checkOptionalProvider("judge", "异源评估 Judge 模型", config.models.judge, env),
-		checkOptionalSearch(config.search, env),
+		checkOptionalProvider(
+			"vision",
+			"云端视觉 API (analyze_visual)",
+			config.models.vision,
+			env,
+			credentialStore,
+			options.authJsonPath,
+		),
+		checkOptionalProvider(
+			"judge",
+			"异源评估 Judge 模型",
+			config.models.judge,
+			env,
+			credentialStore,
+			options.authJsonPath,
+		),
+		checkOptionalSearch(config.search, env, credentialStore),
 	);
 
 	// 3. Local Ollama + 3 Models (bge-m3, reranker, sidecar)
@@ -197,6 +230,116 @@ export async function runDoctorChecks(
 		}
 	}
 
+	// 7. Tool Governance & Runtime Health (PA-TLS-01)
+	const gov =
+		options.toolGovernance ??
+		(() => {
+			const fallback = new ToolGovernanceRegistry(join(workspace.root, ".pi", "tools-governance.json"));
+			fallback.registerBuiltins();
+			return fallback;
+		})();
+	const toolHealth = gov.getHealthSummary();
+	if (toolHealth.unhealthy.length > 0) {
+		items.push({
+			id: "tools_health",
+			name: "工具治理与健康状态",
+			status: "fail",
+			detail: `发现异常工具：${toolHealth.unhealthy.join(", ")}（共 ${toolHealth.total} 个，启用 ${toolHealth.enabled}，停用 ${toolHealth.disabled}）`,
+			fixHint: "运行 /tools health 查看详情或使用 /tools disable <工具名> 临时停用异常工具",
+		});
+	} else if (toolHealth.degraded.length > 0 || toolHealth.disabled > 0) {
+		items.push({
+			id: "tools_health",
+			name: "工具治理与健康状态",
+			status: "warn",
+			detail: `共 ${toolHealth.total} 个工具（启用 ${toolHealth.enabled}，停用 ${toolHealth.disabled}，降级 ${toolHealth.degraded.length}）`,
+			fixHint: "运行 /tools list 核对已停用或降级工具",
+		});
+	} else {
+		items.push({
+			id: "tools_health",
+			name: "工具治理与健康状态",
+			status: "ok",
+			detail: `所有 ${toolHealth.total} 个受管工具元数据校验通过且健康`,
+		});
+	}
+
+	// 8. DPAPI Credential Store Health & Plaintext Config Guard (PA-SEC-08)
+	let plaintextCheckFailed: string | undefined;
+	if (config.configPath && existsSync(config.configPath)) {
+		try {
+			const rawObj: unknown = JSON.parse(readFileSync(config.configPath, "utf8"));
+			if (typeof rawObj === "object" && rawObj !== null && !Array.isArray(rawObj)) {
+				assertConfigHasNoPlaintextKeys(rawObj as Record<string, unknown>, config.configPath);
+			}
+		} catch (error) {
+			plaintextCheckFailed = error instanceof Error ? error.message : String(error);
+		}
+	}
+	if (plaintextCheckFailed) {
+		items.push({
+			id: "credentials",
+			name: "本地凭据安全 (DPAPI / 配置明文检查)",
+			status: "fail",
+			detail: plaintextCheckFailed,
+			fixHint: "请立即删除配置文件中的明文 Key，并改用 /credentials set <名称> 加密存储",
+		});
+	} else if (credentialStore) {
+		const health = credentialStore.verifyHealth();
+		if (!health.ok) {
+			items.push({
+				id: "credentials",
+				name: "本地凭据安全 (DPAPI / 配置明文检查)",
+				status: "fail",
+				detail: `DPAPI 凭据解密失败：${health.failedRefs.map((f) => f.ref).join(", ")}（共 ${health.total} 条）`,
+				fixHint: "请使用 /credentials set <名称> 重新加密录入失效凭据",
+			});
+		} else {
+			items.push({
+				id: "credentials",
+				name: "本地凭据安全 (DPAPI / 配置明文检查)",
+				status: "ok",
+				detail: `配置无明文 Key；DPAPI 凭据库健康（${health.total} 条，路径: ${credentialStore.getFilePath()}）`,
+			});
+		}
+	} else {
+		items.push({
+			id: "credentials",
+			name: "本地凭据安全 (DPAPI / 配置明文检查)",
+			status: "ok",
+			detail: "配置文件无明文 API Key（当前使用环境变量模式，可随时通过 /credentials set 迁移至 DPAPI）",
+		});
+	}
+
+	// 9. Cloud Outbound Channels & OCR Channel Disclosure (PA-SEC-07)
+	const channels = describeCloudOutboundChannels(config);
+	const channelSummary = channels.map((c) => `${c.channel}=${c.providerSummary}`).join(" | ");
+	items.push({
+		id: "cloud_channels",
+		name: "云端外发边界与 OCR 通道 (PA-SEC-07)",
+		status: "ok",
+		detail: `${channelSummary}；cloud:deny 目录=[${config.cloudBoundary.denyDirs.join(", ") || "无"}]`,
+	});
+
+	// 10. Windows Host Git Bash Availability (PA-SEC-09)
+	const gitBash = options.gitBashProbe ? options.gitBashProbe() : detectGitBashPath({ env });
+	if (gitBash.available) {
+		items.push({
+			id: "git_bash",
+			name: "宿主机 Git Bash 环境 (PA-SEC-09)",
+			status: "ok",
+			detail: `已检测到 Git Bash (${gitBash.path})`,
+		});
+	} else {
+		items.push({
+			id: "git_bash",
+			name: "宿主机 Git Bash 环境 (PA-SEC-09)",
+			status: "warn",
+			detail: gitBash.reason ?? "未检测到 Git Bash，宿主机命令将采用 fail-closed 模式拒绝降级 PowerShell",
+			fixHint: "安装 Git for Windows 并将 bash.exe 路径配置到 PI_GIT_BASH_PATH",
+		});
+	}
+
 	const overallOk = !items.some((i) => i.status === "fail");
 	return {
 		generatedAt: new Date().toISOString(),
@@ -247,8 +390,10 @@ export function attachDoctorCommand(pi: ExtensionAPI, runtime: AssistantRuntime,
 function checkOptionalProvider(
 	id: string,
 	name: string,
-	cfg: { provider?: string; baseUrl?: string; apiKeyEnv?: string; model?: string } | undefined,
+	cfg: { provider?: string; baseUrl?: string; apiKeyEnv?: string; credentialRef?: string; model?: string } | undefined,
 	env: NodeJS.ProcessEnv,
+	credentialStore?: CredentialStore,
+	authJsonPath?: string,
 ): DoctorCheckItem {
 	if (!cfg || (!cfg.baseUrl && !cfg.model)) {
 		return {
@@ -258,26 +403,36 @@ function checkOptionalProvider(
 			detail: "未配置（可选，按需在 assistant.config.json 中填写）",
 		};
 	}
-	if (cfg.apiKeyEnv && !env[cfg.apiKeyEnv]?.trim()) {
+	const resolved = credentialStore?.resolveWithSource({
+		credentialRef: cfg.credentialRef,
+		fallbackEnvVar: cfg.apiKeyEnv,
+		provider: cfg.provider,
+		env,
+		authJsonPath,
+	});
+	if ((cfg.credentialRef || cfg.apiKeyEnv) && !resolved && !(cfg.apiKeyEnv && env[cfg.apiKeyEnv]?.trim())) {
 		return {
 			id,
 			name,
 			status: "warn",
-			detail: `已配置模型 ${cfg.model ?? "(未填)"}，但缺少环境变量 ${cfg.apiKeyEnv}`,
-			fixHint: `设置环境变量 ${cfg.apiKeyEnv}`,
+			detail: `已配置模型 ${cfg.model ?? "(未填)"}，但缺少凭据（credentialRef=${cfg.credentialRef ?? "无"}, env=${cfg.apiKeyEnv ?? "无"}）`,
+			fixHint: cfg.credentialRef
+				? `运行 /credentials set ${cfg.credentialRef}${cfg.apiKeyEnv ? ` 或设置环境变量 ${cfg.apiKeyEnv}` : ""}`
+				: `设置环境变量 ${cfg.apiKeyEnv}`,
 		};
 	}
 	return {
 		id,
 		name,
 		status: "ok",
-		detail: `已配置 ${cfg.provider ?? "custom"}/${cfg.model ?? "(default)"}`,
+		detail: `已配置 ${cfg.provider ?? "custom"}/${cfg.model ?? "(default)"}${resolved ? `（来源：${resolved.detail}）` : ""}`,
 	};
 }
 
 function checkOptionalSearch(
-	cfg: { provider?: string; baseUrl?: string; apiKeyEnv?: string } | undefined,
+	cfg: { provider?: string; baseUrl?: string; apiKeyEnv?: string; credentialRef?: string } | undefined,
 	env: NodeJS.ProcessEnv,
+	credentialStore?: CredentialStore,
 ): DoctorCheckItem {
 	if (!cfg || !cfg.baseUrl) {
 		return {
@@ -287,20 +442,27 @@ function checkOptionalSearch(
 			detail: "未配置（可选，按需在 assistant.config.json 中填写 search）",
 		};
 	}
-	if (cfg.apiKeyEnv && !env[cfg.apiKeyEnv]?.trim()) {
+	const resolved = credentialStore?.resolveWithSource({
+		credentialRef: cfg.credentialRef,
+		fallbackEnvVar: cfg.apiKeyEnv,
+		env,
+	});
+	if ((cfg.credentialRef || cfg.apiKeyEnv) && !resolved && !(cfg.apiKeyEnv && env[cfg.apiKeyEnv]?.trim())) {
 		return {
 			id: "search",
 			name: "联网搜索后端 (web_search)",
 			status: "warn",
-			detail: `已配置 ${cfg.provider ?? "custom"} (${cfg.baseUrl})，但缺少环境变量 ${cfg.apiKeyEnv}`,
-			fixHint: `设置环境变量 ${cfg.apiKeyEnv}`,
+			detail: `已配置 ${cfg.provider ?? "custom"} (${cfg.baseUrl})，但缺少凭据（credentialRef=${cfg.credentialRef ?? "无"}, env=${cfg.apiKeyEnv ?? "无"}）`,
+			fixHint: cfg.credentialRef
+				? `运行 /credentials set ${cfg.credentialRef}${cfg.apiKeyEnv ? ` 或设置环境变量 ${cfg.apiKeyEnv}` : ""}`
+				: `设置环境变量 ${cfg.apiKeyEnv}`,
 		};
 	}
 	return {
 		id: "search",
 		name: "联网搜索后端 (web_search)",
 		status: "ok",
-		detail: `已配置 ${cfg.provider ?? "custom"} (${cfg.baseUrl})`,
+		detail: `已配置 ${cfg.provider ?? "custom"} (${cfg.baseUrl})${resolved ? `（来源：${resolved.detail}）` : ""}`,
 	};
 }
 

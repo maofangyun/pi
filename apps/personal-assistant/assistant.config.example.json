@@ -10,10 +10,15 @@
 			"model": "deepseek-v4-pro",
 			"thinking": "high",
 			"baseUrl": null,
-			"apiKeyEnv": "DEEPSEEK_API_KEY"
+			"apiKeyEnv": "DEEPSEEK_API_KEY",
+			"credentialRef": "pi-assistant/deepseek"
 		},
+		"auxiliary": null,
 		"vision": null,
-		"judge": null
+		"judge": null,
+		"sampling": {
+			"temperature": 0.2
+		}
 	},
 	"search": null,
 	"ollama": {
@@ -22,6 +27,40 @@
 		"rerankModel": "bge-reranker-v2-m3",
 		"sidecarModel": "qwen2.5:3b"
 	},
+	"budget": {
+		"maxTurnsPerTask": 25,
+		"maxDurationMs": 1800000,
+		"maxToolCallsPerTask": 80,
+		"costWarnThresholdUsd": 1.0,
+		"dailyLimitUsd": 5.0,
+		"monthlyLimitUsd": 50.0,
+		"budgetWarnRatio": 0.8
+	},
+	"retention": {
+		"artifactsDays": 30,
+		"backupsDays": 30,
+		"tracesDays": 90
+	},
+	"mediaLimits": {
+		"allowedImageExtensions": [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+		"allowPdf": true,
+		"maxFileSizeBytes": 10485760,
+		"maxPdfPagesPerCall": 5
+	},
+	"egress": {
+		"allowDomains": [],
+		"denyDomains": [],
+		"maxParamLength": 512,
+		"maxBodyLength": 8192
+	},
+	"cloudBoundary": {
+		"denyDirs": [],
+		"ocrChannel": "local"
+	},
+	"tools": {
+		"profile": "minimal"
+	},
+	"userHooks": [],
 	"features": {
 		"statusBar": true,
 		"l2MicroCompact": true,

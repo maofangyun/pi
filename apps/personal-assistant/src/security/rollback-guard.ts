@@ -2,11 +2,14 @@
 // and deterministic post-write auto-verification (Python, TS/JS, Markdown YAML frontmatter & wikilinks).
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parse as parseYaml } from "yaml";
 import type { AssistantRuntime } from "../extension.ts";
+import { appendJsonlAtomic } from "../runtime/file-lock.ts";
+import { canonicalizeArgs } from "../runtime/resilience.ts";
 import { checkFileToolAccess, type PathBoundaryPolicy } from "./path-guard.ts";
 
 export interface BackupSnapshotRecord {
@@ -39,10 +42,96 @@ export interface PostWriteVerificationResult {
 	issues: VerificationIssue[];
 }
 
+export interface SideEffectIdempotencyRecord {
+	key: string;
+	runId: string;
+	toolName: string;
+	argsHash: string;
+	targetPath?: string;
+	executedAt: string;
+	resultSummary?: string;
+}
+
 export interface RollbackGuardOptions {
 	policy?: PathBoundaryPolicy;
+	idempotencyLedger?: SideEffectIdempotencyLedger;
+	getActiveRunId?: () => string | undefined;
 	/** Optional custom Python syntax checker (injectable for Docker/tests). */
 	pythonSyntaxChecker?: (filePath: string) => VerificationIssue[];
+}
+
+const SIDE_EFFECT_TOOLS = new Set(["write", "edit", "generate_html_report", "mcp_call"]);
+
+/** Persistent idempotency ledger preventing duplicate side effects across retries and checkpoint recovery (TLS-009, NFR-003). */
+export class SideEffectIdempotencyLedger {
+	private readonly ledgerFilePath: string;
+	private readonly cache = new Map<string, SideEffectIdempotencyRecord>();
+
+	constructor(ledgerFilePath: string) {
+		this.ledgerFilePath = ledgerFilePath;
+		this.reload();
+	}
+
+	/** Compute a deterministic composite key scoped by runId + explicit idempotency key (or tool + canonical args). */
+	computeKey(runId: string, toolName: string, args: Record<string, unknown>, explicitKey?: string): string {
+		if (explicitKey && explicitKey.trim().length > 0) {
+			return `${runId}::${toolName}::${explicitKey.trim()}`;
+		}
+		const argsHash = createHash("sha256").update(canonicalizeArgs(args)).digest("hex").slice(0, 16);
+		return `${runId}::${toolName}::${argsHash}`;
+	}
+
+	/** Check whether a side-effect operation with this key has already completed. */
+	getCompleted(key: string): SideEffectIdempotencyRecord | undefined {
+		return this.cache.get(key);
+	}
+
+	/** Persist a completed side-effect record so subsequent retries/recoveries skip duplicate execution. */
+	recordCompleted(params: {
+		key: string;
+		runId: string;
+		toolName: string;
+		args: Record<string, unknown>;
+		targetPath?: string;
+		resultSummary?: string;
+	}): SideEffectIdempotencyRecord {
+		const record: SideEffectIdempotencyRecord = {
+			key: params.key,
+			runId: params.runId,
+			toolName: params.toolName,
+			argsHash: createHash("sha256").update(canonicalizeArgs(params.args)).digest("hex").slice(0, 16),
+			targetPath: params.targetPath,
+			executedAt: new Date().toISOString(),
+			resultSummary: params.resultSummary,
+		};
+		this.cache.set(record.key, record);
+		mkdirSync(dirname(this.ledgerFilePath), { recursive: true });
+		appendJsonlAtomic(this.ledgerFilePath, record);
+		return record;
+	}
+
+	/** List all completed idempotency keys (optionally filtered by runId). */
+	listCompletedKeys(runId?: string): string[] {
+		const records = [...this.cache.values()];
+		return (runId ? records.filter((r) => r.runId === runId) : records).map((r) => r.key);
+	}
+
+	/** Reload persisted entries from disk (used across process restarts). */
+	reload(): void {
+		this.cache.clear();
+		if (!existsSync(this.ledgerFilePath)) return;
+		const lines = readFileSync(this.ledgerFilePath, "utf8").split(/\r?\n/);
+		for (const line of lines) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			try {
+				const rec = JSON.parse(trimmed) as SideEffectIdempotencyRecord;
+				if (rec.key) this.cache.set(rec.key, rec);
+			} catch {
+				// Ignore malformed ledger line.
+			}
+		}
+	}
 }
 
 /** Pre-write reversible backup store under .pi/backups/<session>/ supporting one-click /rollback. */
@@ -83,7 +172,7 @@ export class RollbackBackupStore {
 			existedBefore,
 		};
 
-		appendFileSync(join(sessionDir, "manifest.jsonl"), `${JSON.stringify(record)}\n`, "utf8");
+		appendJsonlAtomic(join(sessionDir, "manifest.jsonl"), record);
 		return record;
 	}
 
@@ -273,20 +362,37 @@ export function formatVerificationFeedback(result: PostWriteVerificationResult):
 	return lines.join("\n");
 }
 
-/** Attach Layer 2 pre-write snapshots, /rollback command, and post-write auto-verification onto pi. */
+/** Attach Layer 2 pre-write snapshots, side-effect idempotency guard, /rollback command, and post-write verification. */
 export function attachRollbackGuard(
 	pi: ExtensionAPI,
 	runtime: AssistantRuntime,
 	options: RollbackGuardOptions = {},
 ): RollbackBackupStore {
 	const backupStore = new RollbackBackupStore(runtime.workspace.backupsDir);
+	const ledger =
+		options.idempotencyLedger ??
+		new SideEffectIdempotencyLedger(join(runtime.workspace.root, ".pi", "idempotency-ledger.jsonl"));
 
-	// Capture reversible pre-write snapshot before write/edit runs.
+	// Enforce side-effect idempotency and capture reversible pre-write snapshots before write/edit runs.
 	pi.on("tool_call", (event, ctx) => {
+		const input = event.input as Record<string, unknown>;
+		const runId = options.getActiveRunId?.() ?? ctx.sessionManager.getSessionId();
+		const explicitKey = extractIdempotencyKey(input);
+
+		if (SIDE_EFFECT_TOOLS.has(event.toolName) && explicitKey) {
+			const compositeKey = ledger.computeKey(runId, event.toolName, input, explicitKey);
+			const existing = ledger.getCompleted(compositeKey);
+			if (existing) {
+				return {
+					block: true,
+					reason: `幂等防重入拦截（TLS-009）：工具 "${event.toolName}" 的幂等键 "${explicitKey}" 已于 ${existing.executedAt} 执行完成（runId=${existing.runId}），跳过重复副作用执行。`,
+				};
+			}
+		}
+
 		if (event.toolName !== "write" && event.toolName !== "edit") {
 			return undefined;
 		}
-		const input = event.input as Record<string, unknown>;
 		if (typeof input.path !== "string" || input.path.trim().length === 0) {
 			return undefined;
 		}
@@ -300,9 +406,25 @@ export function attachRollbackGuard(
 		return undefined;
 	});
 
-	// Run deterministic post-write verification and attach structured diagnostics to tool result.
+	// Record completed side-effect idempotency keys and run deterministic post-write verification.
 	pi.on("tool_result", (event, ctx) => {
 		if (event.isError) return undefined;
+
+		const runId = options.getActiveRunId?.() ?? ctx.sessionManager.getSessionId();
+		const explicitKey = extractIdempotencyKey(event.input);
+		if (SIDE_EFFECT_TOOLS.has(event.toolName) && explicitKey) {
+			const compositeKey = ledger.computeKey(runId, event.toolName, event.input, explicitKey);
+			if (!ledger.getCompleted(compositeKey)) {
+				ledger.recordCompleted({
+					key: compositeKey,
+					runId,
+					toolName: event.toolName,
+					args: event.input,
+					targetPath: typeof event.input.path === "string" ? resolve(ctx.cwd, event.input.path) : undefined,
+				});
+			}
+		}
+
 		if (event.toolName !== "write" && event.toolName !== "edit") {
 			return undefined;
 		}
@@ -427,6 +549,13 @@ function collectNoteTargetSet(notesDir: string): Set<string> {
 	};
 	walk(notesDir, "");
 	return set;
+}
+
+function extractIdempotencyKey(input: Record<string, unknown>): string | undefined {
+	const raw = input.idempotency_key ?? input.idempotencyKey;
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function sanitizeSegment(value: string): string {

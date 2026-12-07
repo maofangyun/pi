@@ -18,16 +18,22 @@ import { afterEach, describe, expect, it } from "vitest";
 import { loadAssistantConfig } from "../src/config.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
 import { attachPathGuard, checkFileToolAccess, createPathBoundaryPolicy } from "../src/security/path-guard.ts";
-import { attachRollbackGuard, verifyWrittenFile } from "../src/security/rollback-guard.ts";
+import { attachRollbackGuard, SideEffectIdempotencyLedger, verifyWrittenFile } from "../src/security/rollback-guard.ts";
 import {
 	analyzeCommandSemantics,
 	attachSidecarSecurityGuard,
 	buildSidecarPayload,
+	createOllamaSidecarReviewer,
 	type SidecarReviewPayload,
 } from "../src/security/sidecar.ts";
 import { attachHitlTools, HitlAuditStore } from "../src/tools/hitl.ts";
 import { attachMcpProxyTools, validateMcpSupplyChainGate } from "../src/tools/mcp-proxy.ts";
-import { attachVisualTool, executeAnalyzeVisual } from "../src/tools/visual.ts";
+import {
+	attachToolGovernanceModule,
+	ToolGovernanceError,
+	ToolGovernanceRegistry,
+} from "../src/tools/registry-governance.ts";
+import { attachVisualTool, executeAnalyzeVisual, validateVisualMediaInput } from "../src/tools/visual.ts";
 import { attachWebTools, executeFetchUrl, executeWebSearch, htmlToMarkdown } from "../src/tools/web.ts";
 import { initWorkspace } from "../src/workspace.ts";
 
@@ -551,5 +557,201 @@ describe("M4 External tools: web_search, fetch_url, analyze_visual, HITL, and la
 		const schemaOutput = await proxy.discover("calendar-mcp");
 		expect(proxy.isServerStarted("calendar-mcp")).toBe(true);
 		expect(schemaOutput).toContain("calendar-mcp.list_events");
+
+		// Revoke MCP server via /mcp revoke -> subsequent discover & call fail immediately (SEC-012).
+		const { ctx: uiCtx } = createUiContext({ cwd: runtime.workspace.root, hasUI: true });
+		await harness.runCommand("mcp", "revoke calendar-mcp 安全审查撤销", uiCtx);
+		expect(proxy.isRevoked("calendar-mcp")).toBe(true);
+		expect(await proxy.discover("calendar-mcp")).toContain("权限撤销拦截");
+		expect(await proxy.call("calendar-mcp", "list_events", {})).toContain("权限撤销拦截");
+	});
+});
+
+describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar fail-closed", () => {
+	it("rejects incomplete tool metadata and enforces /tools disable & enable (PA-TLS-01)", async () => {
+		const runtime = createTestRuntime();
+		const reg = new ToolGovernanceRegistry();
+		expect(() => reg.register({ name: "incomplete-tool" })).toThrowError(ToolGovernanceError);
+
+		let activeTools = ["read", "write", "web_search"];
+		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+		const commands = new Map<string, (args: string, ctx: unknown) => Promise<void> | void>();
+		const pi = {
+			on(event: string, h: (e: unknown, c: unknown) => unknown) {
+				const list = handlers.get(event) ?? [];
+				list.push(h);
+				handlers.set(event, list);
+				return () => {};
+			},
+			registerCommand(name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+				commands.set(name, opts.handler);
+			},
+			getActiveTools: () => activeTools,
+			setActiveTools: (next: string[]) => {
+				activeTools = next;
+			},
+		} as unknown as ExtensionAPI;
+
+		const gov = attachToolGovernanceModule(pi, runtime);
+		const { ctx } = createUiContext({ cwd: runtime.workspace.root });
+		await commands.get("tools")!("disable web_search 临时关闭联网", ctx);
+		expect(gov.isEnabled("web_search")).toBe(false);
+		expect(activeTools).not.toContain("web_search");
+
+		const blocked = (await handlers.get("tool_call")![0](
+			{ type: "tool_call", toolCallId: "t1", toolName: "web_search", input: { query: "test" } },
+			ctx,
+		)) as { block?: boolean; reason?: string };
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("已停用");
+
+		await commands.get("tools")!("enable web_search", ctx);
+		expect(gov.isEnabled("web_search")).toBe(true);
+		expect(activeTools).toContain("web_search");
+	});
+
+	it("rejects oversized media, unsupported format, and excessive PDF pages (MM-004)", () => {
+		const extCheck = validateVisualMediaInput("doc.exe", { fileSizeBytes: 100 });
+		expect(extCheck.ok).toBe(false);
+
+		const sizeCheck = validateVisualMediaInput("chart.png", {
+			fileSizeBytes: 20 * 1024 * 1024,
+			limits: { maxFileSizeBytes: 5 * 1024 * 1024 },
+		});
+		expect(sizeCheck.ok).toBe(false);
+		if (!sizeCheck.ok) expect(sizeCheck.message).toContain("超过单文件上限");
+
+		const pageCheck = validateVisualMediaInput("report.pdf", {
+			page: 1,
+			pageEnd: 10,
+			fileSizeBytes: 1024,
+			limits: { maxPdfPagesPerCall: 5 },
+		});
+		expect(pageCheck.ok).toBe(false);
+		if (!pageCheck.ok) expect(pageCheck.message).toContain("超过单次最大页数上限");
+	});
+
+	it("invalidates approval ticket when action parameters are mutated after approval (SEC-004, SEC-009)", async () => {
+		const runtime = createTestRuntime();
+		const hitlStore = new HitlAuditStore(runtime.workspace.feedbackDir);
+		const { ctx } = createUiContext({
+			cwd: runtime.workspace.root,
+			selectAnswer: "批准执行 (Approve)",
+		});
+
+		const decision = await hitlStore.promptForApproval(ctx, {
+			sessionId: "sess-bind",
+			runId: "run-bind-01",
+			tool: "write",
+			args: { path: "knowledge/notes/a.md", content: "v1" },
+			targetScope: "knowledge/notes/a.md",
+			actionSummary: "写入笔记 a.md",
+		});
+
+		expect(decision.approved).toBe(true);
+		expect(decision.ticket?.runId).toBe("run-bind-01");
+		expect(hitlStore.findByRunId("run-bind-01")).toHaveLength(1);
+
+		// Exact match passes verification.
+		const valid = hitlStore.verifyApprovalTicket(decision.auditId, {
+			tool: "write",
+			args: { content: "v1", path: "knowledge/notes/a.md" },
+			targetScope: "knowledge/notes/a.md",
+			runId: "run-bind-01",
+		});
+		expect(valid.valid).toBe(true);
+
+		// Mutating target path invalidates the ticket.
+		const tampered = hitlStore.verifyApprovalTicket(decision.auditId, {
+			tool: "write",
+			args: { path: "knowledge/notes/other.md", content: "v1" },
+			targetScope: "knowledge/notes/other.md",
+			runId: "run-bind-01",
+		});
+		expect(tampered.valid).toBe(false);
+		if (!tampered.valid) expect(tampered.reason).toContain("参数绑定校验失败");
+	});
+
+	it("blocks duplicate side-effect execution for identical idempotency_key (TLS-009)", async () => {
+		const runtime = createTestRuntime();
+		const harness = createHarness();
+		const ledger = new SideEffectIdempotencyLedger(join(runtime.workspace.root, ".pi", "idempotency-ledger.jsonl"));
+		attachRollbackGuard(harness.pi, runtime, {
+			idempotencyLedger: ledger,
+			getActiveRunId: () => "run-idem-1",
+		});
+		const { ctx } = createUiContext({ cwd: runtime.workspace.root });
+		const target = join(runtime.workspace.notesDir, "once.md");
+		writeFileSync(target, "# Once\n", "utf8");
+
+		// First execution allowed & recorded on tool_result.
+		const firstCall = await harness.emit(
+			"tool_call",
+			{
+				type: "tool_call",
+				toolCallId: "w-1",
+				toolName: "write",
+				input: { path: target, content: "# Once\n", idempotency_key: "write-once-1" },
+			} as unknown as ToolCallEvent,
+			ctx,
+		);
+		expect(firstCall).toBeUndefined();
+		await harness.emit(
+			"tool_result",
+			{
+				type: "tool_result",
+				toolCallId: "w-1",
+				toolName: "write",
+				input: { path: target, content: "# Once\n", idempotency_key: "write-once-1" },
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+			} as unknown as ToolResultEvent,
+			ctx,
+		);
+
+		// Second execution with same idempotency_key is blocked deterministically.
+		const duplicateCall = (await harness.emit(
+			"tool_call",
+			{
+				type: "tool_call",
+				toolCallId: "w-2",
+				toolName: "write",
+				input: { path: target, content: "# Once\n", idempotency_key: "write-once-1" },
+			} as unknown as ToolCallEvent,
+			ctx,
+		)) as { block?: boolean; reason?: string };
+		expect(duplicateCall?.block).toBe(true);
+		expect(duplicateCall?.reason).toContain("幂等防重入拦截");
+	});
+
+	it("enforces fail-closed when Ollama Sidecar is unreachable or throws (SEC-010, TLS-008)", async () => {
+		const runtime = createTestRuntime();
+		const downReviewer = createOllamaSidecarReviewer(runtime.config.ollama, async () => {
+			throw new Error("ECONNREFUSED 127.0.0.1:11434");
+		});
+		const verdict = await downReviewer({
+			tool: "bash",
+			args: { command: "echo hi" },
+			target_scope: { cwd: runtime.workspace.root, workspaceRoot: runtime.workspace.root, readOnlyZones: [] },
+		});
+		expect(verdict.decision).toBe("confirm");
+		expect(verdict.failClosed).toBe(true);
+
+		const harness = createHarness();
+		const hitlStore = new HitlAuditStore(runtime.workspace.feedbackDir);
+		attachSidecarSecurityGuard(harness.pi, runtime, hitlStore, {
+			reviewer: async () => {
+				throw new Error("Sidecar hook crashed");
+			},
+		});
+		// Non-interactive mode must block fail-closed!
+		const { ctx: headlessCtx } = createUiContext({ cwd: runtime.workspace.root, hasUI: false });
+		const res = (await harness.emit(
+			"tool_call",
+			{ type: "tool_call", toolCallId: "fc-1", toolName: "bash", input: { command: "python a.py" } },
+			headlessCtx,
+		)) as { block?: boolean; reason?: string };
+		expect(res?.block).toBe(true);
+		expect(res?.reason).toContain("Fail-Closed");
 	});
 });

@@ -2,7 +2,7 @@
 // /feedback reflux & prefix export, 4-group RAG ablation metrics & HTML report, E2E + prefix-boundary Pass^3,
 // and non-DeepSeek heterogeneous LLM-as-a-Judge with Hallucination Veto.
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,7 @@ import { attachFeedbackCommand, exportFeedbackAsPrefixCase, inferFeedbackCategor
 import { loadAssistantConfig } from "../src/config.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
 import { EventStore } from "../src/memory/event-store.ts";
+import { cleanupExpiredRuntimeData } from "../src/observability/retention.ts";
 import {
 	attachTraceModule,
 	computeCacheHitRate,
@@ -42,6 +43,8 @@ import { HybridIndexStore } from "../src/rag/index-store.ts";
 import type { RagModelClient } from "../src/rag/ollama-client.ts";
 import type { RawPdfPayload } from "../src/rag/parser.ts";
 import { HybridRetriever } from "../src/rag/retriever.ts";
+import { TaskRunManager } from "../src/runtime/task-run.ts";
+import { HitlAuditStore } from "../src/tools/hitl.ts";
 import { generateInteractiveHtmlReport, validateInteractiveHtmlReport } from "../src/tools/html-report.ts";
 import { initWorkspace } from "../src/workspace.ts";
 
@@ -568,5 +571,169 @@ describe("M7 Two-layer Agent regression suites (E2E + Prefix Boundary Pass^3) & 
 		expect(cleanEval.vetoTriggered).toBe(false);
 		expect(cleanEval.finalScore).toBe(92);
 		expect(cleanEval.passed).toBe(true);
+
+		// 4. Judge supports KNO-005 epistemicDistinction rubric dimension.
+		const epistemicEval = await evaluateWithHeterogeneousJudge(
+			judgeConfig,
+			{
+				taskPrompt: "区分事实与推断总结财报",
+				candidateOutput: "事实：营收 12 亿（q3-brief.pdf#p2）。推断：利润率有望改善。未验证假设：Q4 需求保持平稳。",
+				referenceFacts: ["营收 12 亿元"],
+				allowedSources: ["q3-brief.pdf#p2"],
+			},
+			{
+				env: { JUDGE_API_KEY: "j-key" },
+				fetchFn: async () =>
+					new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											clarity: 3,
+											completeness: 3,
+											actionability: 3,
+											provenanceAccuracy: 3,
+											epistemicDistinction: 3,
+											hallucination_detected: false,
+											veto_reason: "",
+											rationale: "清晰区分了事实、推断与未验证假设",
+										}),
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					),
+			},
+		);
+		expect(epistemicEval.rubric.epistemicDistinction).toBe(3);
+		expect(epistemicEval.finalScore).toBe(100);
+	});
+});
+
+describe("M7 Trace runId audit + redaction + budget_exceeded halt & /cleanup retention (PA-SEC-04, PA-NFR-01)", () => {
+	it("redacts secrets from trace logs, halts with budget_exceeded, and reconstructs /trace run <runId>", async () => {
+		const runtime = createTestRuntime();
+		const harness = createHarness();
+		const runMgr = new TaskRunManager();
+		const hitlStore = new HitlAuditStore(runtime.workspace.feedbackDir);
+
+		const run = runMgr.createRun("sess-budget", "高耗能分析");
+		runMgr.transition(run.runId, "running");
+		hitlStore.record({
+			sessionId: "sess-budget",
+			runId: run.runId,
+			policyVersion: "pa-sec-policy-v1",
+			tool: "bash",
+			actionSummary: "放行网络",
+			approved: true,
+			kind: "approval",
+		});
+
+		const traceStore = attachTraceModule(harness.pi, runtime, {
+			budget: { maxTurnsPerTask: 1, maxToolCallsPerTask: 10 },
+			taskRunManager: runMgr,
+			hitlStore,
+		});
+
+		const { ctx, notifications } = createMockCtx({ sessionId: "sess-budget" });
+		await harness.emit("agent_start", { type: "agent_start" }, ctx);
+		await harness.emit(
+			"tool_result",
+			{
+				type: "tool_result",
+				toolCallId: "t1",
+				toolName: "search_knowledge",
+				input: { query: "key sk-secret1234567890abcdef1234" },
+				content: [{ type: "text", text: "ok" }],
+				details: { hits: [] },
+				isError: false,
+			} as unknown as ToolResultEvent,
+			ctx,
+		);
+		await harness.emit(
+			"turn_end",
+			{
+				type: "turn_end",
+				turnIndex: 1,
+				entries: [],
+				continue: false,
+				outcome: "completed",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					api: "openai-completions",
+					provider: "deepseek",
+					model: "deepseek-v4-pro",
+					usage: {
+						input: 100,
+						output: 50,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 150,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				},
+			} as unknown as TurnEndEvent,
+			ctx,
+		);
+
+		// Budget exceeded transitioned TaskRun cleanly.
+		expect(runMgr.getRun(run.runId)?.status).toBe("budget_exceeded");
+
+		// Trace file on disk must have redacted the plaintext API key!
+		const monthFile = join(runtime.workspace.tracesDir, `${new Date().toISOString().slice(0, 7)}.jsonl`);
+		const diskText = readFileSync(monthFile, "utf8");
+		expect(diskText).not.toContain("sk-secret1234567890abcdef1234");
+		expect(diskText).toContain("[REDACTED:openai_or_deepseek_api_key]");
+
+		// /trace run <runId> reconstructs turns and approval chain.
+		expect(traceStore.findByRunId(run.runId)).toHaveLength(1);
+		await harness.runCommand("trace", `run ${run.runId}`, ctx);
+		expect(
+			notifications.some((n) => n.message.includes(`runId=${run.runId}`) && n.message.includes("放行网络")),
+		).toBe(true);
+	});
+
+	it("cleans expired artifacts/backups/traces while hard-protecting knowledge/ and archived files (SEC-011)", () => {
+		const runtime = createTestRuntime();
+		const now = new Date("2026-11-28T00:00:00Z");
+		const oldDate = new Date("2026-08-01T00:00:00Z"); // > 110 days old
+
+		const oldArtifact = join(runtime.workspace.artifactsDir, "old.txt");
+		const archivedArtifact = join(runtime.workspace.artifactsDir, "archived", "keep.txt");
+		const freshArtifact = join(runtime.workspace.artifactsDir, "fresh.txt");
+		const oldBackup = join(runtime.workspace.backupsDir, "old.bak");
+		const oldTrace = join(runtime.workspace.tracesDir, "2026-08.jsonl");
+		const oldKnowledgeNote = join(runtime.workspace.notesDir, "evergreen.md");
+
+		mkdirSync(join(runtime.workspace.artifactsDir, "archived"), { recursive: true });
+		writeFileSync(oldArtifact, "expired", "utf8");
+		writeFileSync(archivedArtifact, "archived-keep", "utf8");
+		writeFileSync(freshArtifact, "fresh", "utf8");
+		writeFileSync(oldBackup, "old-bak", "utf8");
+		writeFileSync(oldTrace, "{}\n", "utf8");
+		writeFileSync(oldKnowledgeNote, "# Evergreen\n", "utf8");
+
+		for (const file of [oldArtifact, archivedArtifact, oldBackup, oldTrace, oldKnowledgeNote]) {
+			utimesSync(file, oldDate, oldDate);
+		}
+		utimesSync(freshArtifact, now, now);
+
+		const report = cleanupExpiredRuntimeData(runtime.workspace, {
+			now,
+			retention: { artifactsDays: 30, backupsDays: 30, tracesDays: 90 },
+		});
+
+		expect(report.deletedFiles).toHaveLength(3);
+		expect(existsSync(oldArtifact)).toBe(false);
+		expect(existsSync(oldBackup)).toBe(false);
+		expect(existsSync(oldTrace)).toBe(false);
+		expect(existsSync(freshArtifact)).toBe(true);
+		expect(existsSync(archivedArtifact)).toBe(true);
+		expect(existsSync(oldKnowledgeNote)).toBe(true);
 	});
 });

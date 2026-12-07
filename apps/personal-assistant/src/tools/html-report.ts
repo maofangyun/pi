@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { scanTextForSecrets } from "../memory/secret-guard.ts";
 
 export interface HtmlReportKpi {
 	label: string;
@@ -316,6 +317,15 @@ export function validateInteractiveHtmlReport(html: string): HtmlReportValidatio
 				`内联 <script> #${scriptIndex} 存在 JavaScript 语法错误：${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
+	}
+
+	// Enforce SEC-008: prohibit plaintext API keys/tokens/passwords/private keys in deliverable HTML.
+	const secretScan = scanTextForSecrets(html);
+	if (secretScan.hasSecrets) {
+		const kinds = [...new Set(secretScan.matches.map((m) => m.kind))];
+		errors.push(
+			`敏感凭证守卫拦截（SEC-008）：检测到 HTML 交付报告包含明文凭证（${kinds.join(", ")}），禁止生成交付文件。`,
+		);
 	}
 
 	return {

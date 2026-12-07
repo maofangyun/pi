@@ -2,6 +2,7 @@
 // repeated header/footer filtering, scanned-page detection, and cross-page sentence stitching.
 
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { basename, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
@@ -12,16 +13,20 @@ export interface MarkdownFrontmatter {
 	date?: string;
 	aliases: string[];
 	sources: string[];
+	cloudDeny?: boolean;
 }
 
 export interface ParsedSection {
 	headings: string[];
 	text: string;
 	pageRange?: [number, number];
+	slideRange?: [number, number];
 }
 
+export type ParsedDocSourceType = "markdown" | "pdf" | "docx" | "pptx" | "html" | "epub" | "image";
+
 export interface ParsedDocument {
-	sourceType: "markdown" | "pdf";
+	sourceType: ParsedDocSourceType;
 	relPath: string;
 	title: string;
 	tags: string[];
@@ -30,6 +35,31 @@ export interface ParsedDocument {
 	wikilinks: string[];
 	sections: ParsedSection[];
 	scannedPages: number[];
+	cloudDeny?: boolean;
+	sourceUrl?: string;
+	fetchedAt?: string;
+	needsVisualOcr?: boolean;
+}
+
+export interface RawOfficeSection {
+	headings: string[];
+	text: string;
+	slide_range?: [number, number];
+}
+
+export interface RawOfficePayload {
+	source_type: "docx" | "pptx" | "html" | "epub";
+	title?: string;
+	source_url?: string;
+	fetched_at?: string;
+	sections: RawOfficeSection[];
+}
+
+export interface OfficeExtractOptions {
+	pythonBin?: string;
+	scriptPath?: string;
+	timeoutMs?: number;
+	customExtractor?: (filePath: string, ext: string) => RawOfficePayload;
 }
 
 export interface RawPdfPage {
@@ -55,7 +85,16 @@ export interface PdfExtractOptions {
 	customExtractor?: (filePath: string) => RawPdfPayload;
 }
 
-const DEFAULT_PDF_SCRIPT = fileURLToPath(new URL("../../scripts/parse_pdf.py", import.meta.url));
+function resolveBundledScript(name: string): string {
+	const fromSrc = fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url));
+	if (existsSync(fromSrc)) return fromSrc;
+	const fromDist = fileURLToPath(new URL(`../../../scripts/${name}`, import.meta.url));
+	if (existsSync(fromDist)) return fromDist;
+	return fromSrc;
+}
+
+const DEFAULT_PDF_SCRIPT = resolveBundledScript("parse_pdf.py");
+const DEFAULT_OFFICE_SCRIPT = resolveBundledScript("parse_office.py");
 const PAGE_NUMBER_LINE =
 	/^(?:第\s*\d+\s*页(?:\s*[/／]\s*共?\s*\d+\s*页?)?|page\s+\d+(?:\s+of\s+\d+)?|[-—–]?\s*\d+\s*[-—–]?)$/i;
 
@@ -135,6 +174,7 @@ export function parseMarkdownDocument(content: string, relPath: string, fallback
 		wikilinks,
 		sections,
 		scannedPages: [],
+		cloudDeny: frontmatter.cloudDeny,
 	};
 }
 
@@ -301,6 +341,116 @@ export function parsePdfDocument(
 	return normalizeParsedPdf(raw, relPath, fallbackDateIso);
 }
 
+/** Normalize raw office/web-clip/epub parser JSON into a ParsedDocument with slide_range / chapter / URL metadata (PA-MEM-05). */
+export function normalizeParsedOfficeDocument(
+	raw: RawOfficePayload,
+	relPath: string,
+	fallbackDateIso: string,
+): ParsedDocument {
+	const normalizedPath = relPath.replace(/\\/g, "/");
+	const title = raw.title?.trim() || basename(normalizedPath, extname(normalizedPath));
+	const sections: ParsedSection[] = raw.sections
+		.filter((s) => s.text.trim().length > 0)
+		.map((s) => ({
+			headings: s.headings.length > 0 ? s.headings : [title],
+			text: s.text.trim(),
+			pageRange: s.slide_range,
+			slideRange: s.slide_range,
+		}));
+	const tags: string[] = [raw.source_type];
+	if (raw.source_url) tags.push(`url:${raw.source_url}`);
+
+	return {
+		sourceType: raw.source_type,
+		relPath: normalizedPath,
+		title,
+		tags,
+		updatedAt: (raw.fetched_at ?? fallbackDateIso).slice(0, 10),
+		aliases: [],
+		wikilinks: [],
+		sections,
+		scannedPages: [],
+		sourceUrl: raw.source_url,
+		fetchedAt: raw.fetched_at ?? fallbackDateIso,
+	};
+}
+
+/** Parse a local HTML web clip directly in TypeScript without external runtime deps, preserving canonical URL & date. */
+export function parseHtmlClipDocument(html: string, relPath: string, fallbackDateIso: string): ParsedDocument {
+	const normalizedPath = relPath.replace(/\\/g, "/");
+	const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+	const title = titleMatch
+		? titleMatch[1].replace(/\s+/g, " ").trim()
+		: basename(normalizedPath, extname(normalizedPath));
+	const urlMatch = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i);
+	const sourceUrl = urlMatch?.[1]?.trim();
+
+	const body = html
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/<(script|style|noscript|nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+		.replace(/<[^>]+>/g, "\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+
+	return normalizeParsedOfficeDocument(
+		{
+			source_type: "html",
+			title,
+			source_url: sourceUrl,
+			fetched_at: fallbackDateIso,
+			sections: body ? [{ headings: [title], text: body }] : [],
+		},
+		normalizedPath,
+		fallbackDateIso,
+	);
+}
+
+/** Parse docx / pptx / epub / html via scripts/parse_office.py (or an injected extractor for tests/sandbox). */
+export function parseOfficeDocument(
+	filePath: string,
+	relPath: string,
+	fallbackDateIso: string,
+	options: OfficeExtractOptions = {},
+): ParsedDocument {
+	const ext = extname(filePath).toLowerCase();
+	if (options.customExtractor) {
+		return normalizeParsedOfficeDocument(options.customExtractor(filePath, ext), relPath, fallbackDateIso);
+	}
+	const pythonBin = options.pythonBin ?? (process.platform === "win32" ? "python" : "python3");
+	const scriptPath = options.scriptPath ?? DEFAULT_OFFICE_SCRIPT;
+	const stdout = execFileSync(pythonBin, [scriptPath, filePath], {
+		encoding: "utf8",
+		timeout: options.timeoutMs ?? 60_000,
+		maxBuffer: 20 * 1024 * 1024,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const parsed = JSON.parse(stdout) as RawOfficePayload;
+	return normalizeParsedOfficeDocument(parsed, relPath, fallbackDateIso);
+}
+
+/** Build a metadata-only ParsedDocument stub for standalone image notes flagged for OCR (PA-MEM-05). */
+export function parseImageNoteDocument(relPath: string, fallbackDateIso: string): ParsedDocument {
+	const normalizedPath = relPath.replace(/\\/g, "/");
+	const title = basename(normalizedPath, extname(normalizedPath));
+	return {
+		sourceType: "image",
+		relPath: normalizedPath,
+		title,
+		tags: ["image", "needs_visual_ocr"],
+		updatedAt: fallbackDateIso.slice(0, 10),
+		aliases: [],
+		wikilinks: [],
+		sections: [
+			{
+				headings: [title],
+				text: `[图片笔记: ${title} | 路径: ${normalizedPath} | 状态: needs_visual_ocr，待视觉/OCR 通道提取内容]`,
+			},
+		],
+		scannedPages: [1],
+		needsVisualOcr: true,
+	};
+}
+
 function runPythonPdfExtractor(filePath: string, options: PdfExtractOptions): RawPdfPayload {
 	const pythonBin = options.pythonBin ?? (process.platform === "win32" ? "python" : "python3");
 	const scriptPath = options.scriptPath ?? DEFAULT_PDF_SCRIPT;
@@ -345,6 +495,9 @@ function extractFrontmatter(content: string): { frontmatter: MarkdownFrontmatter
 				? rawDate.trim()
 				: undefined;
 
+	const rawCloud = typeof record.cloud === "string" ? record.cloud.trim().toLowerCase() : undefined;
+	const cloudDeny = rawCloud === "deny" || record.cloud_deny === true;
+
 	return {
 		frontmatter: {
 			title: typeof record.title === "string" ? record.title.trim() : undefined,
@@ -352,6 +505,7 @@ function extractFrontmatter(content: string): { frontmatter: MarkdownFrontmatter
 			date: date && date.length > 0 ? date : undefined,
 			aliases: normalizeStringList(record.aliases),
 			sources: normalizeStringList(record.sources),
+			cloudDeny,
 		},
 		body,
 	};

@@ -1,11 +1,20 @@
 // Local observability ledger (evidence/traces/YYYY-MM.jsonl): token/cache hit rate, TTFT,
 // estimated cost, tool & RAG metrics, Sidecar blocks, Skill/experience activation tracking, and budget guardrails.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { CostBudgetLedger } from "../commands/cost.ts";
+import { DEFAULT_BUDGET_CONFIG, type ModelSamplingConfig } from "../config.ts";
+import type { TodoItem } from "../context/todo.ts";
 import type { AssistantRuntime } from "../extension.ts";
+import { redactSecretsInValue } from "../memory/secret-guard.ts";
+import { appendJsonlAtomic } from "../runtime/file-lock.ts";
+import type { ModelRouter } from "../runtime/model-router.ts";
+import { CURRENT_SCHEMA_VERSIONS } from "../runtime/schema-version.ts";
+import { isTerminalTaskRunStatus, type TaskRunManager } from "../runtime/task-run.ts";
+import type { HitlAuditRecord, HitlAuditStore } from "../tools/hitl.ts";
 
 export interface TraceToolCallStat {
 	name: string;
@@ -20,12 +29,16 @@ export interface TraceRagQueryStat {
 }
 
 export interface TraceTurnRecord {
+	schema_version?: number;
 	id: string;
 	timestamp: string;
 	sessionId: string;
+	runId?: string;
 	turnIndex: number;
 	provider: string;
 	model: string;
+	thinking?: string;
+	sampling?: ModelSamplingConfig;
 	inputTokens: number;
 	outputTokens: number;
 	reasoningTokens: number;
@@ -38,6 +51,7 @@ export interface TraceTurnRecord {
 	ragQueries: TraceRagQueryStat[];
 	sidecarBlocks: number;
 	activatedArtifacts: string[];
+	approvalIds?: string[];
 }
 
 export interface TraceSummary {
@@ -59,16 +73,25 @@ export interface TraceSummary {
 
 export interface TraceBudgetConfig {
 	maxTurnsPerTask: number;
+	maxDurationMs: number;
+	maxToolCallsPerTask: number;
 	costWarnThresholdUsd: number;
 }
 
 export interface AttachTraceOptions {
 	budget?: Partial<TraceBudgetConfig>;
+	taskRunManager?: TaskRunManager;
+	hitlStore?: HitlAuditStore;
+	costLedger?: CostBudgetLedger;
+	modelRouter?: ModelRouter;
+	getTodos?: () => readonly TodoItem[];
 }
 
 const DEFAULT_BUDGET: TraceBudgetConfig = {
-	maxTurnsPerTask: 25,
-	costWarnThresholdUsd: 1.0,
+	maxTurnsPerTask: DEFAULT_BUDGET_CONFIG.maxTurnsPerTask,
+	maxDurationMs: DEFAULT_BUDGET_CONFIG.maxDurationMs,
+	maxToolCallsPerTask: DEFAULT_BUDGET_CONFIG.maxToolCallsPerTask,
+	costWarnThresholdUsd: DEFAULT_BUDGET_CONFIG.costWarnThresholdUsd,
 };
 
 /** Compute Prompt Cache hit rate safely as cacheRead / (input + cacheRead). */
@@ -102,17 +125,19 @@ export class TraceStore {
 		this.tracesDir = tracesDir;
 	}
 
-	/** Append a completed turn trace record to its monthly JSONL file. */
+	/** Append a completed turn trace record to its monthly JSONL file after redacting plaintext secrets (SEC-008, PA-NFR-02). */
 	append(record: Omit<TraceTurnRecord, "id"> & { id?: string }): TraceTurnRecord {
 		mkdirSync(this.tracesDir, { recursive: true });
 		this.seq += 1;
 		const full: TraceTurnRecord = {
+			schema_version: record.schema_version ?? CURRENT_SCHEMA_VERSIONS.trace,
 			...record,
 			id: record.id ?? `tr-${Date.now()}-${this.seq}`,
 		};
-		const month = full.timestamp.slice(0, 7) || new Date().toISOString().slice(0, 7);
-		appendFileSync(join(this.tracesDir, `${month}.jsonl`), `${JSON.stringify(full)}\n`, "utf8");
-		return full;
+		const sanitized = redactSecretsInValue(full).value;
+		const month = sanitized.timestamp.slice(0, 7) || new Date().toISOString().slice(0, 7);
+		appendJsonlAtomic(join(this.tracesDir, `${month}.jsonl`), sanitized);
+		return sanitized;
 	}
 
 	/** Load all recorded trace turns chronologically across all monthly files. */
@@ -135,6 +160,11 @@ export class TraceStore {
 			}
 		}
 		return out;
+	}
+
+	/** Query all turn trace records bound to a specific TaskRun runId. */
+	findByRunId(runId: string): TraceTurnRecord[] {
+		return this.loadAll().filter((rec) => rec.runId === runId);
 	}
 
 	/** Aggregate metrics across all turns or a single sessionId. */
@@ -217,7 +247,28 @@ export function formatTraceSummary(summary: TraceSummary, scopeLabel: string): s
 	return lines.join("\n");
 }
 
-/** Attach local Trace recording, budget guardrails, TUI footer stats, and /trace command onto pi. */
+/** Format the reconstructed execution & approval audit chain for a single runId (/trace run <runId>). */
+export function formatRunTraceChain(
+	runId: string,
+	turns: readonly TraceTurnRecord[],
+	approvals: readonly HitlAuditRecord[],
+): string {
+	const summary = summarizeTraceRecords(turns);
+	const lines = [formatTraceSummary(summary, `runId=${runId}`), `- 审批与安全审计记录 (${approvals.length} 条):`];
+	if (approvals.length === 0) {
+		lines.push("  (无人工审批记录)");
+	} else {
+		for (const a of approvals) {
+			const verdict = a.approved === true ? "APPROVED" : a.approved === false ? "REJECTED" : "INPUT";
+			lines.push(
+				`  * ${a.id} [${verdict} | policy=${a.policyVersion ?? "n/a"} | tool=${a.tool ?? "n/a"}] ${a.actionSummary}${a.reason ? ` (${a.reason})` : ""}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+/** Attach local Trace recording, budget guardrails (with budget_exceeded halt), TUI footer stats, and /trace command. */
 export function attachTraceModule(
 	pi: ExtensionAPI,
 	runtime: AssistantRuntime,
@@ -225,17 +276,29 @@ export function attachTraceModule(
 ): TraceStore {
 	const store = new TraceStore(runtime.workspace.tracesDir);
 	const budget: TraceBudgetConfig = {
-		maxTurnsPerTask: options.budget?.maxTurnsPerTask ?? DEFAULT_BUDGET.maxTurnsPerTask,
-		costWarnThresholdUsd: options.budget?.costWarnThresholdUsd ?? DEFAULT_BUDGET.costWarnThresholdUsd,
+		maxTurnsPerTask:
+			options.budget?.maxTurnsPerTask ?? runtime.config.budget.maxTurnsPerTask ?? DEFAULT_BUDGET.maxTurnsPerTask,
+		maxDurationMs:
+			options.budget?.maxDurationMs ?? runtime.config.budget.maxDurationMs ?? DEFAULT_BUDGET.maxDurationMs,
+		maxToolCallsPerTask:
+			options.budget?.maxToolCallsPerTask ??
+			runtime.config.budget.maxToolCallsPerTask ??
+			DEFAULT_BUDGET.maxToolCallsPerTask,
+		costWarnThresholdUsd:
+			options.budget?.costWarnThresholdUsd ??
+			runtime.config.budget.costWarnThresholdUsd ??
+			DEFAULT_BUDGET.costWarnThresholdUsd,
 	};
 
 	let requestStartedAt = 0;
+	let taskStartedAt = 0;
 	let firstStreamTokenAt: number | undefined;
 	let turnToolCalls: TraceToolCallStat[] = [];
 	let turnRagQueries: TraceRagQueryStat[] = [];
 	let turnSidecarBlocks = 0;
 	let turnActivatedArtifacts: string[] = [];
 	let taskTurnCount = 0;
+	let taskToolCallCount = 0;
 	let sessionCostUsd = 0;
 	let costWarned = false;
 
@@ -251,12 +314,37 @@ export function attachTraceModule(
 	pi.on("session_start", () => {
 		resetTurnBuffers();
 		taskTurnCount = 0;
+		taskToolCallCount = 0;
+		taskStartedAt = 0;
 		sessionCostUsd = 0;
 		costWarned = false;
 	});
 
+	pi.on("before_agent_start", (_event, ctx) => {
+		if (!options.costLedger) return undefined;
+		const status = options.costLedger.checkBudget(runtime.config.budget);
+		if (!status.allowed) {
+			const msg = `长期预算护栏拦截 (PA-EVAL-02)：${status.blockedReason ?? "日/月费用已达上限"}。已拒绝启动新任务。`;
+			const activeRun = options.taskRunManager?.getActiveRun();
+			if (activeRun && !isTerminalTaskRunStatus(activeRun.status)) {
+				options.taskRunManager?.transition(activeRun.runId, "budget_exceeded", { reason: msg });
+			}
+			if (typeof ctx.abort === "function") {
+				ctx.abort();
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(msg, "warning");
+			}
+		} else if (status.warnings.length > 0 && ctx.hasUI) {
+			ctx.ui.notify(`[费用预警] ${status.warnings.join("；")}`, "warning");
+		}
+		return undefined;
+	});
+
 	pi.on("agent_start", () => {
 		taskTurnCount = 0;
+		taskToolCallCount = 0;
+		taskStartedAt = Date.now();
 	});
 
 	pi.on("before_provider_request", () => {
@@ -312,7 +400,18 @@ export function attachTraceModule(
 		const outputTokens = usage?.output ?? 0;
 		const cacheReadTokens = usage?.cacheRead ?? 0;
 		const reasoningTokens = estimateReasoningTokens(assistant);
-		const estimatedCostUsd = usage?.cost?.total ?? 0;
+		const modelName = assistant?.model ?? runtime.config.models.main.model;
+		const rawCostUsd = usage?.cost?.total ?? 0;
+		const estimatedCostUsd =
+			rawCostUsd > 0
+				? rawCostUsd
+				: options.modelRouter
+					? options.modelRouter.estimateCostUsd(modelName, {
+							inputTokens,
+							outputTokens,
+							cacheReadTokens,
+						})
+					: 0;
 		const durationMs = requestStartedAt > 0 ? Math.round(performance.now() - requestStartedAt) : 0;
 		const ttftMs =
 			requestStartedAt > 0 && firstStreamTokenAt !== undefined
@@ -320,12 +419,25 @@ export function attachTraceModule(
 				: undefined;
 
 		const sessionId = ctx.sessionManager.getSessionId();
+		const activeRun = options.taskRunManager?.getActiveRun();
+		const runId = activeRun?.runId;
+		taskToolCallCount += turnToolCalls.length;
+		const runApprovals =
+			runId && options.hitlStore ? options.hitlStore.findByRunId(runId).map((a) => a.id) : undefined;
+
+		const activeParams = options.modelRouter?.getActiveParams();
 		store.append({
 			timestamp: new Date().toISOString(),
 			sessionId,
+			runId,
 			turnIndex: event.turnIndex,
 			provider: assistant?.provider ?? runtime.config.models.main.provider,
-			model: assistant?.model ?? runtime.config.models.main.model,
+			model: modelName,
+			thinking: activeParams?.thinking ?? runtime.config.models.main.thinking,
+			sampling:
+				activeParams && (activeParams.temperature !== undefined || activeParams.topP !== undefined)
+					? { temperature: activeParams.temperature, topP: activeParams.topP }
+					: runtime.config.models.sampling,
 			inputTokens,
 			outputTokens,
 			reasoningTokens,
@@ -338,22 +450,75 @@ export function attachTraceModule(
 			ragQueries: turnRagQueries,
 			sidecarBlocks: turnSidecarBlocks,
 			activatedArtifacts: turnActivatedArtifacts,
+			approvalIds: runApprovals && runApprovals.length > 0 ? runApprovals : undefined,
 		});
+
+		if (options.costLedger) {
+			options.costLedger.recordSpend({
+				sessionId,
+				runId,
+				model: modelName,
+				channel: "main_model",
+				costUsd: estimatedCostUsd,
+				inputTokens,
+				outputTokens,
+				cacheReadTokens,
+			});
+		}
+
+		if (activeRun && !isTerminalTaskRunStatus(activeRun.status)) {
+			options.taskRunManager?.recordBudgetDelta(activeRun.runId, {
+				turns: 1,
+				durationMs,
+				estimatedCostUsd,
+			});
+		}
 
 		sessionCostUsd += estimatedCostUsd;
 		const summary = store.summarize(sessionId);
+		const elapsedTaskMs = taskStartedAt > 0 ? Date.now() - taskStartedAt : durationMs;
 
-		if (ctx.hasUI) {
-			ctx.ui.setStatus(
-				"assistant-trace",
-				`cache ${(summary.cacheHitRate * 100).toFixed(0)}% | $${summary.estimatedCostUsd.toFixed(4)} | turns ${summary.turns}`,
-			);
+		const exceededReasons: string[] = [];
+		if (taskTurnCount >= budget.maxTurnsPerTask) {
+			exceededReasons.push(`轮次达上限 (${taskTurnCount}/${budget.maxTurnsPerTask})`);
+		}
+		if (taskToolCallCount >= budget.maxToolCallsPerTask) {
+			exceededReasons.push(`工具调用达上限 (${taskToolCallCount}/${budget.maxToolCallsPerTask})`);
+		}
+		if (elapsedTaskMs >= budget.maxDurationMs) {
+			exceededReasons.push(`执行时长达上限 (${elapsedTaskMs}ms/${budget.maxDurationMs}ms)`);
+		}
+		if (options.costLedger) {
+			const longTerm = options.costLedger.checkBudget(runtime.config.budget);
+			if (!longTerm.allowed && longTerm.blockedReason) {
+				exceededReasons.push(longTerm.blockedReason);
+			}
+		}
+
+		if (exceededReasons.length > 0 && activeRun && !isTerminalTaskRunStatus(activeRun.status)) {
+			const doneTodos = (options.getTodos?.() ?? []).filter((t) => t.status === "completed").map((t) => t.title);
+			const stopReason = `预算护栏触发安全停止：${exceededReasons.join("；")}${doneTodos.length > 0 ? `。已完成：${doneTodos.join("、")}` : ""}`;
+			options.taskRunManager?.transition(activeRun.runId, "budget_exceeded", { reason: stopReason });
+			if (typeof ctx.abort === "function") {
+				ctx.abort();
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(`[预算护栏停止] ${stopReason}`, "warning");
+			}
+		} else if (ctx.hasUI) {
 			if (taskTurnCount >= budget.maxTurnsPerTask) {
 				ctx.ui.notify(
 					`[预算护栏提醒] 当前任务已执行 ${taskTurnCount} 轮（阈值 ${budget.maxTurnsPerTask}），请注意检查是否陷入无效循环。`,
 					"warning",
 				);
 			}
+		}
+
+		if (ctx.hasUI) {
+			ctx.ui.setStatus(
+				"assistant-trace",
+				`cache ${(summary.cacheHitRate * 100).toFixed(0)}% | $${summary.estimatedCostUsd.toFixed(4)} | turns ${summary.turns}`,
+			);
 			if (!costWarned && sessionCostUsd >= budget.costWarnThresholdUsd) {
 				costWarned = true;
 				ctx.ui.notify(
@@ -367,9 +532,25 @@ export function attachTraceModule(
 	});
 
 	pi.registerCommand("trace", {
-		description: "查看当前会话（或加 all 查看全部）的 Token、Prompt Cache 命中率、费用与产物激活统计",
+		description: "查看 Token/Prompt Cache/费用统计或按 runId 还原执行链：/trace [all | run <runId>]",
 		handler: async (args, ctx) => {
-			const showAll = args.trim().toLowerCase() === "all";
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const mode = parts[0]?.toLowerCase();
+
+			if (mode === "run" && parts[1]) {
+				const targetRunId = parts[1];
+				const turns = store.findByRunId(targetRunId);
+				const approvals = options.hitlStore?.findByRunId(targetRunId) ?? [];
+				const text = formatRunTraceChain(targetRunId, turns, approvals);
+				if (ctx.hasUI) {
+					ctx.ui.notify(text, "info");
+				} else {
+					console.log(text);
+				}
+				return;
+			}
+
+			const showAll = mode === "all";
 			const sessionId = ctx.sessionManager.getSessionId();
 			const summary = showAll ? store.summarize() : store.summarize(sessionId);
 			const text = formatTraceSummary(summary, showAll ? "全局累计" : `会话 ${sessionId}`);

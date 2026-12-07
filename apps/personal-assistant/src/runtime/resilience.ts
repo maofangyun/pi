@@ -4,12 +4,30 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { SideEffectIdempotencyLedger } from "../security/rollback-guard.ts";
 
 export interface ResilienceOptions {
 	idleTimeoutMs?: number;
 	maxDuplicateFailures?: number;
 	onWatchdogAbort?: (idleMs: number) => void;
+	onMainModelFailure?: (errorMessage: string) => void;
+	idempotencyLedger?: SideEffectIdempotencyLedger;
 }
+
+export interface IdempotentRetryParams<T> {
+	runId: string;
+	toolName: string;
+	args: Record<string, unknown>;
+	idempotencyKey?: string;
+	ledger?: SideEffectIdempotencyLedger;
+	maxAttempts?: number;
+	baseDelayMs?: number;
+	run: () => Promise<T>;
+}
+
+export type IdempotentRetryOutcome<T> =
+	| { skippedDuplicate: true; existingKey: string; executedAt: string }
+	| { skippedDuplicate: false; attempts: number; value: T };
 
 export interface DuplicateCallVerdict {
 	fingerprint: string;
@@ -52,6 +70,53 @@ export function isTransientProviderError(statusOrMessage: number | string): bool
 export function computeExponentialBackoffMs(attempt: number, baseMs = 1000, capMs = 30_000): number {
 	const exp = Math.min(capMs, baseMs * 2 ** Math.max(0, attempt - 1));
 	return exp;
+}
+
+/**
+ * Execute a transient-retriable side-effect operation guarded by the M4 idempotency ledger (TLS-009, NFR-003).
+ * Guarantees retries or recovery never re-run an already-completed side effect.
+ */
+export async function executeWithIdempotentRetry<T>(
+	params: IdempotentRetryParams<T>,
+): Promise<IdempotentRetryOutcome<T>> {
+	const compositeKey = params.ledger?.computeKey(params.runId, params.toolName, params.args, params.idempotencyKey);
+	if (params.ledger && compositeKey) {
+		const existing = params.ledger.getCompleted(compositeKey);
+		if (existing) {
+			return { skippedDuplicate: true, existingKey: existing.key, executedAt: existing.executedAt };
+		}
+	}
+
+	const maxAttempts = Math.max(1, params.maxAttempts ?? 3);
+	const baseDelayMs = Math.max(0, params.baseDelayMs ?? 10);
+	let lastError: unknown;
+
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		try {
+			const value = await params.run();
+			if (params.ledger && compositeKey) {
+				params.ledger.recordCompleted({
+					key: compositeKey,
+					runId: params.runId,
+					toolName: params.toolName,
+					args: params.args,
+				});
+			}
+			return { skippedDuplicate: false, attempts: attempt, value };
+		} catch (error) {
+			lastError = error;
+			const msg = error instanceof Error ? error.message : String(error);
+			if (attempt >= maxAttempts || !isTransientProviderError(msg)) {
+				throw error;
+			}
+			if (baseDelayMs > 0) {
+				const delay = computeExponentialBackoffMs(attempt, baseDelayMs, 5_000);
+				await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
+			}
+		}
+	}
+
+	throw lastError;
 }
 
 /** Streaming idle watchdog that aborts stalled provider streams when no chunks arrive within idleTimeoutMs. */
@@ -226,11 +291,12 @@ export function attachResilienceModule(pi: ExtensionAPI, options: ResilienceOpti
 			if (assistant.stopReason === "error") {
 				const errMsg = assistant.errorMessage ?? "主模型调用失败";
 				abnormalExit.markAbnormal(errMsg);
+				options.onMainModelFailure?.(errMsg);
 				if (ctx.hasUI) {
 					ctx.ui.notify(
 						[
 							`[主模型异常暂停] ${assistant.provider}/${assistant.model} 调用失败：${errMsg}`,
-							"按架构策略不做跨厂商自动接管。已暂停后台摘要钩子，请检查网络/额度后重试，或运行 /doctor 诊断。",
+							"按架构策略不做跨厂商自动接管。已暂停后台摘要钩子并收敛 TaskRun 状态，请检查网络/额度后重试，或运行 /doctor 诊断。",
 						].join("\n"),
 						"error",
 					);

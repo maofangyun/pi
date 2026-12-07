@@ -24,6 +24,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
+import { attachSessionCommand, listSessionRecords, searchSessionRecords } from "../src/commands/session.ts";
 import { loadAssistantConfig } from "../src/config.ts";
 import {
 	attachCompactionModule,
@@ -38,12 +39,14 @@ import {
 import { attachStatusBarModule, isAgentStatusMessage } from "../src/context/status-bar.ts";
 import {
 	attachSystemPromptModule,
+	buildAssistantSystemPromptPreamble,
 	compileStaticUserProfile,
 	computePromptPrefixHash,
 } from "../src/context/system-prompt.ts";
 import { attachTodoModule, TodoStore } from "../src/context/todo.ts";
 import { computeUsageRatio, estimateConversationTokens, estimateTextTokens } from "../src/context/token-estimator.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
+import { TaskRunManager } from "../src/runtime/task-run.ts";
 import { initWorkspace } from "../src/workspace.ts";
 
 const tempDirs: string[] = [];
@@ -863,5 +866,87 @@ describe("M2 built-in Agent Skills", () => {
 			expect((frontmatter.description ?? "").length).toBeGreaterThan(20);
 			expect((frontmatter.description ?? "").length).toBeLessThanOrEqual(1024);
 		}
+
+		// KNO-005: system prompt and note-organization skill enforce fact / inference / unverified-assumption distinction.
+		expect(buildAssistantSystemPromptPreamble()).toContain("未验证假设");
+		const noteSkill = readFileSync(join(skillsDir, "note-organization", "SKILL.md"), "utf8");
+		expect(noteSkill).toContain("KNO-005");
+	});
+});
+
+describe("M2 /session lifecycle commands and <agent_status> runId injection (PA-MEM-02, PA-CTX-01)", () => {
+	it("supports search, rename, archive, export (md/json), and safe delete without touching knowledge/", async () => {
+		const runtime = createTestRuntime();
+		const harness = createExtensionHarness();
+		const metaPath = attachSessionCommand(harness.pi, runtime);
+
+		const notePath = join(runtime.workspace.notesDir, "keep-me.md");
+		writeFileSync(notePath, "# Keep\n", "utf8");
+
+		const sessFile = join(runtime.workspace.sessionsDir, "sess-finance-01.jsonl");
+		writeFileSync(
+			sessFile,
+			[
+				JSON.stringify({ type: "session", id: "sess-finance-01", timestamp: "2026-11-28T08:00:00Z" }),
+				JSON.stringify({
+					type: "message",
+					id: "m1",
+					timestamp: "2026-11-28T08:01:00Z",
+					message: { role: "user", content: "核对 Q4 增值税发票与科目汇总" },
+				}),
+			].join("\n"),
+			"utf8",
+		);
+
+		const { ctx } = createMockContext({ cwd: runtime.workspace.root, sessionId: "sess-finance-01" });
+
+		// Search
+		expect(searchSessionRecords(runtime.workspace.sessionsDir, metaPath, "增值税")).toHaveLength(1);
+
+		// Rename
+		await harness.runCommand("session", "rename sess-finance-01 Q4税务核对", ctx);
+		expect(listSessionRecords(runtime.workspace.sessionsDir, metaPath)[0]?.name).toBe("Q4税务核对");
+
+		// Export MD & JSON
+		const mdOut = join(runtime.workspace.artifactsDir, "exports", "out.md");
+		const jsonOut = join(runtime.workspace.artifactsDir, "exports", "out.json");
+		await harness.runCommand("session", `export sess-finance-01 md ${mdOut}`, ctx);
+		await harness.runCommand("session", `export sess-finance-01 json ${jsonOut}`, ctx);
+		expect(readFileSync(mdOut, "utf8")).toContain("Q4税务核对");
+		expect(readFileSync(jsonOut, "utf8")).toContain("sess-finance-01");
+
+		// Archive hides from active list by default
+		await harness.runCommand("session", "archive sess-finance-01", ctx);
+		expect(listSessionRecords(runtime.workspace.sessionsDir, metaPath)).toHaveLength(0);
+		expect(listSessionRecords(runtime.workspace.sessionsDir, metaPath, { includeArchived: true })).toHaveLength(1);
+
+		// Delete removes session JSONL while keeping knowledge/ intact
+		await harness.runCommand("session", "delete sess-finance-01", ctx);
+		expect(existsSync(sessFile)).toBe(false);
+		expect(existsSync(notePath)).toBe(true);
+	});
+
+	it("includes active TaskRun runId and status inside <agent_status>", async () => {
+		const runtime = createTestRuntime();
+		const harness = createExtensionHarness();
+		const todoStore = new TodoStore(runtime.workspace.artifactsDir, "sess-run-bar");
+		const runMgr = new TaskRunManager();
+		const run = runMgr.createRun("sess-run-bar", "测试状态栏");
+		runMgr.transition(run.runId, "running");
+
+		attachStatusBarModule(harness.pi, runtime, todoStore, undefined, () => runMgr.getActiveRun());
+		const { ctx } = createMockContext({ cwd: runtime.workspace.root, sessionId: "sess-run-bar" });
+		const ctxResult = (await harness.emit(
+			"context",
+			{ type: "context", messages: [{ role: "user", content: "hi", timestamp: 1 }] } satisfies ContextEvent,
+			ctx,
+		)) as { messages: AgentMessage[] };
+		const statusMsg = ctxResult.messages[1];
+		const text =
+			statusMsg.role === "user" && Array.isArray(statusMsg.content) && statusMsg.content[0].type === "text"
+				? statusMsg.content[0].text
+				: "";
+		expect(text).toContain(`run_id: ${run.runId}`);
+		expect(text).toContain("run_status: running");
 	});
 });

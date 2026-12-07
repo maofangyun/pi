@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import type { OptionalSearchConfig } from "../config.ts";
 import { spillLargeToolOutput } from "../context/compaction.ts";
 import type { AssistantRuntime } from "../extension.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
 
 export interface WebSearchResultItem {
 	title: string;
@@ -17,6 +18,9 @@ export interface WebToolsOptions {
 	fetchFn?: typeof fetch;
 	env?: NodeJS.ProcessEnv;
 	timeoutMs?: number;
+	credentialStore?: CredentialStore;
+	/** Callback invoked whenever external untrusted content is ingested (marks active TaskRun as tainted). */
+	onExternalContentIngested?: (source: string) => void;
 }
 
 const WebSearchParams = Type.Object({
@@ -80,11 +84,15 @@ export async function executeWebSearch(
 	}
 
 	const env = options.env ?? process.env;
-	const apiKey = searchConfig.apiKeyEnv ? env[searchConfig.apiKeyEnv]?.trim() : undefined;
-	if (searchConfig.apiKeyEnv && !apiKey) {
+	const apiKey = options.credentialStore
+		? options.credentialStore.resolve(searchConfig.credentialRef, searchConfig.apiKeyEnv, env)
+		: searchConfig.apiKeyEnv
+			? env[searchConfig.apiKeyEnv]?.trim()
+			: undefined;
+	if ((searchConfig.credentialRef || searchConfig.apiKeyEnv) && !apiKey) {
 		return {
 			ok: false,
-			message: `联网搜索后端缺少环境变量 ${searchConfig.apiKeyEnv}，请设置后再调用 web_search。`,
+			message: `联网搜索后端缺少凭据（credentialRef=${searchConfig.credentialRef ?? "无"}, apiKeyEnv=${searchConfig.apiKeyEnv ?? "无"}），请配置后再调用 web_search。`,
 		};
 	}
 
@@ -128,6 +136,9 @@ export async function executeWebSearch(
 
 		const payload: unknown = await res.json();
 		const items = parseSearchResponse(payload).slice(0, maxResults);
+		if (items.length > 0) {
+			options.onExternalContentIngested?.(`web_search:${query}`);
+		}
 		return { ok: true, items };
 	} catch (error) {
 		return {
@@ -163,19 +174,54 @@ export async function executeFetchUrl(
 
 	const fetchFn = options.fetchFn ?? fetch;
 	const timeoutMs = options.timeoutMs ?? 20_000;
+	const MAX_REDIRECTS = 5;
 
 	try {
-		const res = await fetchFn(parsedUrl.toString(), {
-			method: "GET",
-			headers: {
-				"User-Agent": "pi-personal-assistant/0.1",
-				Accept: "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
-			},
-			signal: AbortSignal.timeout(timeoutMs),
-		});
+		let currentUrl = parsedUrl;
+		let res: Response | undefined;
+		for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+			res = await fetchFn(currentUrl.toString(), {
+				method: "GET",
+				credentials: "omit",
+				redirect: "manual",
+				headers: {
+					"User-Agent": "pi-personal-assistant/0.1",
+					Accept: "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
+				},
+				signal: AbortSignal.timeout(timeoutMs),
+			});
 
-		if (!res.ok) {
-			return { ok: false, message: `fetch_url 请求失败 (HTTP ${res.status})：${urlStr}` };
+			if (res.status >= 300 && res.status < 400) {
+				const location = res.headers.get("location");
+				if (!location) {
+					return { ok: false, message: `fetch_url 收到重定向状态 (HTTP ${res.status}) 但缺少 Location 头。` };
+				}
+				if (hop === MAX_REDIRECTS) {
+					return { ok: false, message: `fetch_url 重定向次数超过上限（${MAX_REDIRECTS} 次），已中止。` };
+				}
+				let nextUrl: URL;
+				try {
+					nextUrl = new URL(location, currentUrl);
+				} catch {
+					return { ok: false, message: `fetch_url 重定向目标不是合法 URL：${location}` };
+				}
+				if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+					return {
+						ok: false,
+						message: `出于安全策略（PA-SEC-06），fetch_url 禁止重定向至非 http(s) 协议目标："${nextUrl.protocol}"（${location}）。`,
+					};
+				}
+				currentUrl = nextUrl;
+				continue;
+			}
+			break;
+		}
+
+		if (!res || !res.ok) {
+			return {
+				ok: false,
+				message: `fetch_url 请求失败 (HTTP ${res?.status ?? "unknown"})：${currentUrl.toString()}`,
+			};
 		}
 
 		const contentType = res.headers.get("content-type") ?? "text/plain";
@@ -186,7 +232,8 @@ export async function executeFetchUrl(
 			converted.length > maxChars
 				? `${converted.slice(0, maxChars)}\n\n... [truncated at ${maxChars} chars]`
 				: converted;
-		const wrapped = wrapExternalContent(parsedUrl.toString(), bounded);
+		const wrapped = wrapExternalContent(currentUrl.toString(), bounded);
+		options.onExternalContentIngested?.(currentUrl.toString());
 
 		if (options.artifactsDir && options.sessionId && options.toolCallId) {
 			const spilled = spillLargeToolOutput({
@@ -217,6 +264,19 @@ export async function executeFetchUrl(
 
 /** Register web_search and fetch_url tools onto pi's ExtensionAPI. */
 export function attachWebTools(pi: ExtensionAPI, runtime: AssistantRuntime, options: WebToolsOptions = {}): void {
+	const resolvedOptions: WebToolsOptions = {
+		...options,
+		credentialStore: options.credentialStore ?? runtime.credentialStore,
+		onExternalContentIngested:
+			options.onExternalContentIngested ??
+			((source: string) => {
+				const active = runtime.taskRunManager?.getActiveRun();
+				if (active) {
+					runtime.taskRunManager?.markTainted(active.runId, source);
+				}
+			}),
+	};
+
 	pi.registerTool({
 		name: "web_search",
 		label: "Web Search",
@@ -224,7 +284,12 @@ export function attachWebTools(pi: ExtensionAPI, runtime: AssistantRuntime, opti
 		promptSnippet: "联网搜索外部资料（需在 assistant.config.json 中配置 search 后端）",
 		parameters: WebSearchParams,
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-			const res = await executeWebSearch(runtime.config.search, params.query, params.max_results ?? 5, options);
+			const res = await executeWebSearch(
+				runtime.config.search,
+				params.query,
+				params.max_results ?? 5,
+				resolvedOptions,
+			);
 			if (!res.ok) {
 				return { content: [{ type: "text", text: res.message }], details: { configured: false } };
 			}
@@ -263,7 +328,7 @@ export function attachWebTools(pi: ExtensionAPI, runtime: AssistantRuntime, opti
 		parameters: FetchUrlParams,
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const res = await executeFetchUrl(params.url, {
-				...options,
+				...resolvedOptions,
 				maxChars: params.max_chars,
 				artifactsDir: runtime.workspace.artifactsDir,
 				sessionId: ctx.sessionManager.getSessionId(),

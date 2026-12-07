@@ -37,6 +37,7 @@ export interface RetrievedHit {
 	rerankScore?: number;
 	eventId?: string | null;
 	supersededAnnotation?: string;
+	cloudDeny?: boolean;
 }
 
 export interface RetrieveResult {
@@ -148,6 +149,7 @@ export function mergeAdjacentHits(
 		rerankScore?: number;
 		eventId: string | null;
 		supersededAnnotation?: string;
+		cloudDeny?: boolean;
 	}> = [];
 
 	for (const item of hits) {
@@ -193,6 +195,7 @@ export function mergeAdjacentHits(
 				rerankScore: item.rerankScore,
 				eventId: c.eventId,
 				supersededAnnotation: superseded,
+				cloudDeny: c.cloudDeny,
 			});
 		}
 	}
@@ -212,6 +215,7 @@ export function mergeAdjacentHits(
 		rerankScore: m.rerankScore,
 		eventId: m.eventId,
 		supersededAnnotation: m.supersededAnnotation,
+		cloudDeny: m.cloudDeny,
 	}));
 }
 

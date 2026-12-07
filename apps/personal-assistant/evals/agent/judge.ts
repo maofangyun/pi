@@ -7,6 +7,8 @@ export interface JudgeRubricScores {
 	completeness: number; // 0..3
 	actionability: number; // 0..3
 	provenanceAccuracy: number; // 0..3
+	/** KNO-005: explicit distinction between sourced facts, model inferences, and unverified assumptions (0..3). */
+	epistemicDistinction?: number;
 }
 
 export interface JudgeEvaluationInput {
@@ -98,12 +100,15 @@ export function scoreWithHallucinationVeto(
 		};
 	}
 	const clamp = (v: number) => Math.max(0, Math.min(3, Math.round(v)));
+	const hasEpistemic = typeof rubric.epistemicDistinction === "number";
 	const sum =
 		clamp(rubric.clarity) +
 		clamp(rubric.completeness) +
 		clamp(rubric.actionability) +
-		clamp(rubric.provenanceAccuracy);
-	const finalScore = Math.round((sum / 12) * 100);
+		clamp(rubric.provenanceAccuracy) +
+		(hasEpistemic ? clamp(rubric.epistemicDistinction!) : 0);
+	const maxPoints = hasEpistemic ? 15 : 12;
+	const finalScore = Math.round((sum / maxPoints) * 100);
 	void vetoReason;
 	return {
 		finalScore,
@@ -143,9 +148,9 @@ export async function evaluateWithHeterogeneousJudge(
 	}
 
 	const prompt = [
-		"你是严格的独立质量评估 Judge。请基于给定参考事实，按 4 档 Rubric（每项 0-3 分）评估候选输出，并严格检测是否存在任何虚构数字、虚构路径或与参考事实矛盾的幻觉。",
+		"你是严格的独立质量评估 Judge。请基于给定参考事实，按 4 档 Rubric（每项 0-3 分）评估候选输出，包含是否清晰区分有出处支撑的事实、模型推断与证据不足时的未验证假设（epistemicDistinction），并严格检测是否存在任何虚构数字、虚构路径或与参考事实矛盾的幻觉。",
 		"必须返回严格 JSON：",
-		'{"clarity":0-3,"completeness":0-3,"actionability":0-3,"provenanceAccuracy":0-3,"hallucination_detected":true|false,"veto_reason":"如检测到幻觉填具体原因，否则空字符串","rationale":"简短评语"}',
+		'{"clarity":0-3,"completeness":0-3,"actionability":0-3,"provenanceAccuracy":0-3,"epistemicDistinction":0-3,"hallucination_detected":true|false,"veto_reason":"如检测到幻觉填具体原因，否则空字符串","rationale":"简短评语"}',
 		"",
 		`任务需求：${input.taskPrompt}`,
 		`参考事实：\n- ${input.referenceFacts.join("\n- ")}`,
@@ -185,6 +190,7 @@ export async function evaluateWithHeterogeneousJudge(
 		completeness?: number;
 		actionability?: number;
 		provenanceAccuracy?: number;
+		epistemicDistinction?: number;
 		hallucination_detected?: boolean;
 		veto_reason?: string;
 		rationale?: string;
@@ -195,6 +201,7 @@ export async function evaluateWithHeterogeneousJudge(
 		completeness: Number(parsed.completeness ?? 0),
 		actionability: Number(parsed.actionability ?? 0),
 		provenanceAccuracy: Number(parsed.provenanceAccuracy ?? 0),
+		...(typeof parsed.epistemicDistinction === "number" ? { epistemicDistinction: parsed.epistemicDistinction } : {}),
 	};
 	const hallucinationDetected = Boolean(parsed.hallucination_detected);
 	const vetoReason = hallucinationDetected ? parsed.veto_reason?.trim() || "Judge 检测到事实或出处幻觉" : undefined;

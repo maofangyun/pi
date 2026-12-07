@@ -14,7 +14,9 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
+import { attachMemoryCommand, MemoryControlStore } from "../src/commands/memory.ts";
 import { loadAssistantConfig } from "../src/config.ts";
+import { attachSystemPromptModule } from "../src/context/system-prompt.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
 import {
 	attachMemoryEventModule,
@@ -28,6 +30,7 @@ import {
 	ProfileValidationError,
 	validateProfileCard,
 } from "../src/memory/profile-store.ts";
+import { redactSecretsInText, SecretGuardError, scanTextForSecrets } from "../src/memory/secret-guard.ts";
 import { chunkDocument, enrichChunksWithL2Prefix } from "../src/rag/chunker.ts";
 import { HybridIndexStore, tokenizeForFts } from "../src/rag/index-store.ts";
 import { OllamaClient, type RagModelClient } from "../src/rag/ollama-client.ts";
@@ -667,5 +670,131 @@ describe("M3 Hybrid SQLite Index + RRF Retriever + Reranker + Agentic RAG Tools"
 		const health = await client.healthCheck();
 		expect(health.reachable).toBe(true);
 		expect(health.missingModels).toEqual(["bge-reranker-v2-m3"]);
+	});
+});
+
+describe("M3 SecretGuard and /memory control commands (PA-SEC-04, PA-MEM-02)", () => {
+	it("blocks plaintext API keys/tokens/passwords from being written into ProfileStore and EventStore", () => {
+		const runtime = createTestRuntime();
+		const profileStore = new ProfileStore(runtime.workspace.profileDir, runtime.workspace.knowledgeDir);
+		const eventStore = new EventStore(runtime.workspace.eventsDir);
+
+		const leakText = "My key is sk-live1234567890abcdef1234 and postgres://admin:SuperSecret99@db.local:5432/app";
+		expect(scanTextForSecrets(leakText).hasSecrets).toBe(true);
+		const redacted = redactSecretsInText(leakText);
+		expect(redacted.redactedCount).toBe(2);
+		expect(redacted.text).not.toContain("sk-live1234567890abcdef1234");
+		expect(redacted.text).not.toContain("SuperSecret99");
+
+		expect(() =>
+			profileStore.applyApprovedCard({
+				id: "pref-secret-leak",
+				category: "auth",
+				key: "api_key",
+				value: "sk-proj-abcdefghijklmnopqrstuvwxyz1234",
+				scope: "all",
+				status: "active",
+				confidence: "confirmed",
+				backstory: "test",
+				evidence_refs: [{ session: "s1", turn: 1 }],
+				created_at: "2026-11-28T00:00:00Z",
+				updated_at: "2026-11-28T00:00:00Z",
+			}),
+		).toThrowError(SecretGuardError);
+
+		expect(() =>
+			eventStore.append({
+				id: "evt-20261128-099",
+				session_id: "s1",
+				timestamp: "2026-11-28T10:00:00Z",
+				topic: "配置检查",
+				entities: ["API"],
+				summary: "使用了 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_secret_token",
+				decisions: [],
+				open_items: [],
+				artifacts: [],
+				supersedes: null,
+				evidence_ref: "evidence/sessions/s1.jsonl#L1-L5",
+			}),
+		).toThrowError(SecretGuardError);
+	});
+
+	it("/memory off disables both <user_profile> injection and automatic event appends; edit & delete work cleanly", async () => {
+		const runtime = createTestRuntime();
+		const harness = createFakeExtensionHarness();
+		const profileStore = new ProfileStore(runtime.workspace.profileDir, runtime.workspace.knowledgeDir);
+		profileStore.applyApprovedCard({
+			id: "pref-lang",
+			category: "style",
+			key: "language",
+			value: "使用简体中文输出",
+			scope: "全局",
+			status: "active",
+			confidence: "confirmed",
+			backstory: "用户偏好",
+			evidence_refs: [{ session: "s0", turn: 1 }],
+			created_at: "2026-11-28T00:00:00Z",
+			updated_at: "2026-11-28T00:00:00Z",
+		});
+
+		const controlStore = new MemoryControlStore(join(runtime.workspace.root, ".pi", "memory-control.json"));
+		attachSystemPromptModule(harness.pi, runtime, { isMemoryEnabled: (sid) => controlStore.isEnabled(sid) });
+		const eventStore = attachMemoryEventModule(harness.pi, runtime, {
+			isMemoryEnabled: (sid) => controlStore.isEnabled(sid),
+		});
+		attachMemoryCommand(harness.pi, runtime, profileStore, eventStore, controlStore);
+
+		const notifications: string[] = [];
+		const ctx = {
+			hasUI: true,
+			ui: {
+				notify(msg: string) {
+					notifications.push(msg);
+				},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-mem-ctrl",
+				getSessionFile: () => join(runtime.workspace.sessionsDir, "sess-mem-ctrl.jsonl"),
+				getBranch: () => [
+					{
+						type: "message",
+						id: "u1",
+						parentId: null,
+						timestamp: "2026-11-28T10:00:00Z",
+						message: { role: "user", content: "临时私密会话内容", timestamp: 1 },
+					},
+				],
+			},
+		} as unknown as ExtensionContext & ExtensionCommandContext;
+
+		// Turn memory off globally.
+		await harness.runCommand("memory", "off", ctx);
+		expect(controlStore.isEnabled("sess-mem-ctrl")).toBe(false);
+
+		// before_agent_start must NOT inject <user_profile>.
+		const beforeEvt = {
+			type: "before_agent_start",
+			messageType: "user",
+			prompt: "你好",
+			systemPrompt: "",
+			systemPromptOptions: { sections: {} as Record<string, string> },
+		};
+		await harness.emit("before_agent_start", beforeEvt, ctx);
+		expect(beforeEvt.systemPromptOptions.sections.user_profile).toBeUndefined();
+
+		// session_shutdown must NOT append any event while memory is off.
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+		expect(eventStore.loadAll()).toHaveLength(0);
+
+		// Edit and delete profile card via /memory.
+		await harness.runCommand("memory", "edit pref-lang 使用简洁中文输出", ctx);
+		expect(profileStore.getCard("pref-lang")?.value).toBe("使用简洁中文输出");
+		await harness.runCommand("memory", "delete pref-lang", ctx);
+		expect(profileStore.getCard("pref-lang")).toBeUndefined();
+
+		// Turn memory back on.
+		await harness.runCommand("memory", "on", ctx);
+		expect(controlStore.isEnabled("sess-mem-ctrl")).toBe(true);
+		expect(notifications.some((m) => m.includes("已全局关闭记忆"))).toBe(true);
 	});
 });

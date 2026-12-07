@@ -5,6 +5,7 @@ import { join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { AssistantRuntime } from "../extension.ts";
+import { filterHitsForCloudDelivery } from "../security/cloud-boundary.ts";
 import type { ChunkSourceType } from "./chunker.ts";
 import { HybridIndexStore, type MetadataFilter } from "./index-store.ts";
 import { OllamaClient, type RagModelClient } from "./ollama-client.ts";
@@ -102,22 +103,28 @@ export function attachRagModule(
 		parameters: SearchKnowledgeParams,
 		async execute(_toolCallId, params) {
 			const sourceTypes: ChunkSourceType[] =
-				params.type === "markdown" ? ["markdown"] : params.type === "pdf" ? ["pdf"] : ["markdown", "pdf"];
+				params.type === "markdown"
+					? ["markdown"]
+					: params.type === "pdf"
+						? ["pdf"]
+						: ["markdown", "pdf", "docx", "pptx", "html", "epub", "image"];
 			const filter: MetadataFilter = {
 				sourceTypes,
 				dir: params.dir,
 				tags: params.tags,
 			};
-			const result = await retriever.retrieve({
+			const rawResult = await retriever.retrieve({
 				query: params.query,
 				filter,
 				topK: params.top_k ?? 8,
 				useReranker: runtime.config.features.reranker,
 			});
+			const boundaryFiltered = filterHitsForCloudDelivery(rawResult.hits, runtime.config.cloudBoundary);
+			const result = { ...rawResult, hits: boundaryFiltered.hits };
 
 			return {
 				content: [{ type: "text", text: formatRetrievedHits(result) }],
-				details: result,
+				details: { ...result, cloudDeniedPaths: boundaryFiltered.redactedDenyPaths },
 			};
 		},
 	});

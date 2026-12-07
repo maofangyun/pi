@@ -1,13 +1,14 @@
 // Pure CLI argument parsing and pi launch argument construction for the personal assistant.
 
 import type { AssistantConfig } from "./config.ts";
+import type { TaskRunStatus } from "./runtime/task-run.ts";
 import type { WorkspacePaths } from "./workspace.ts";
 
 export type ParsedAssistantCli =
 	| { kind: "help" }
 	| {
 			kind: "subcommand";
-			name: "doctor" | "eval";
+			name: "doctor" | "eval" | "run";
 			args: string[];
 			configPath?: string;
 			workspaceDir?: string;
@@ -19,6 +20,14 @@ export type ParsedAssistantCli =
 			workspaceDir?: string;
 			piArgs: string[];
 	  };
+
+export interface ParsedRunSubcommandOptions {
+	prompt: string;
+	json: boolean;
+	sessionId?: string;
+	rpc: boolean;
+	extraArgs: string[];
+}
 
 /** Parse assistant-specific flags while preserving all pi CLI arguments intact. */
 export function parseAssistantCliArgs(argv: string[]): ParsedAssistantCli {
@@ -44,11 +53,24 @@ export function parseAssistantCliArgs(argv: string[]): ParsedAssistantCli {
 			initOnly = true;
 			continue;
 		}
-		if (piArgs.length === 0 && (arg === "doctor" || arg === "eval")) {
+		if (piArgs.length === 0 && (arg === "doctor" || arg === "eval" || arg === "run")) {
+			const subArgs: string[] = [];
+			for (let j = i + 1; j < argv.length; j++) {
+				const subArg = argv[j];
+				if (subArg === "--config" && j + 1 < argv.length) {
+					configPath = argv[++j];
+					continue;
+				}
+				if (subArg === "--workspace" && j + 1 < argv.length) {
+					workspaceDir = argv[++j];
+					continue;
+				}
+				subArgs.push(subArg);
+			}
 			return {
 				kind: "subcommand",
 				name: arg,
-				args: argv.slice(i + 1),
+				args: subArgs,
 				configPath,
 				workspaceDir,
 			};
@@ -99,6 +121,105 @@ export function buildPiLaunchArgs(
 
 	args.push(...userPiArgs);
 	return args;
+}
+
+/** Parse arguments for `pi-assistant run --prompt <text> [--json] [--session <id>] [--rpc]` (PA-RUN-04). */
+export function parseRunSubcommandArgs(
+	args: readonly string[],
+): { ok: true; options: ParsedRunSubcommandOptions } | { ok: false; error: string } {
+	let prompt = "";
+	let json = false;
+	let sessionId: string | undefined;
+	let rpc = false;
+	const extraArgs: string[] = [];
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if ((arg === "--prompt" || arg === "-p") && i + 1 < args.length) {
+			prompt = args[++i];
+			continue;
+		}
+		if (arg === "--json") {
+			json = true;
+			continue;
+		}
+		if (arg === "--session" && i + 1 < args.length) {
+			sessionId = args[++i];
+			continue;
+		}
+		if (arg === "--rpc") {
+			rpc = true;
+			continue;
+		}
+		extraArgs.push(arg);
+	}
+
+	if (!prompt.trim() && !rpc) {
+		return {
+			ok: false,
+			error: "缺少必填参数 --prompt <text>。用法：pi-assistant run --prompt <任务描述> [--json] [--session <id>]",
+		};
+	}
+
+	return {
+		ok: true,
+		options: {
+			prompt: prompt.trim(),
+			json,
+			sessionId,
+			rpc,
+			extraArgs,
+		},
+	};
+}
+
+export interface HeadlessRunResult {
+	runId: string;
+	status: TaskRunStatus;
+	result: string;
+	terminationReason?: string;
+	exitCode: number;
+}
+
+/** Map TaskRun terminal status to deterministic CLI exit codes (PA-RUN-04). */
+export function mapTaskRunStatusToExitCode(status: TaskRunStatus): number {
+	switch (status) {
+		case "completed":
+			return 0;
+		case "partially_completed":
+			return 2;
+		case "budget_exceeded":
+			return 3;
+		default:
+			return 1;
+	}
+}
+
+/** Execute a headless single-shot task with an injected executor (non-interactive fail-closed semantics, PA-RUN-04). */
+export async function executeHeadlessWithRunner(options: {
+	prompt: string;
+	sessionId?: string;
+	rpc?: boolean;
+	executor: (req: {
+		prompt: string;
+		sessionId?: string;
+		rpc: boolean;
+		hasUI: false;
+	}) => Promise<{ runId: string; status: TaskRunStatus; result: string; terminationReason?: string }>;
+}): Promise<HeadlessRunResult> {
+	const outcome = await options.executor({
+		prompt: options.prompt,
+		sessionId: options.sessionId,
+		rpc: Boolean(options.rpc),
+		hasUI: false,
+	});
+	return {
+		runId: outcome.runId,
+		status: outcome.status,
+		result: outcome.result,
+		terminationReason: outcome.terminationReason,
+		exitCode: mapTaskRunStatusToExitCode(outcome.status),
+	};
 }
 
 function hasAnyFlag(args: string[], names: readonly string[]): boolean {

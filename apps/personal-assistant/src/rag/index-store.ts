@@ -5,11 +5,29 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { type CloudBoundaryConfig, DEFAULT_CLOUD_BOUNDARY_CONFIG, DEFAULT_OLLAMA_CONFIG } from "../config.ts";
 import { validateMemoryEvent } from "../memory/event-store.ts";
+import { withFileLock } from "../runtime/file-lock.ts";
+import {
+	CURRENT_CHUNK_PARAMS_VERSION,
+	CURRENT_SCHEMA_VERSIONS,
+	CURRENT_TOKENIZER_VERSION,
+	checkIndexSignatureCompatibility,
+	type IndexEmbeddingSignature,
+} from "../runtime/schema-version.ts";
+import { isCloudDeniedDocument } from "../security/cloud-boundary.ts";
 import type { WorkspacePaths } from "../workspace.ts";
 import { type ChunkSourceType, chunkDocument, chunkMemoryEvent, type DocumentChunk } from "./chunker.ts";
 import type { RagModelClient } from "./ollama-client.ts";
-import { type PdfExtractOptions, parseMarkdownDocument, parsePdfDocument } from "./parser.ts";
+import {
+	type OfficeExtractOptions,
+	type PdfExtractOptions,
+	parseHtmlClipDocument,
+	parseImageNoteDocument,
+	parseMarkdownDocument,
+	parseOfficeDocument,
+	parsePdfDocument,
+} from "./parser.ts";
 
 export interface ManifestFileEntry {
 	sha256: string;
@@ -17,10 +35,13 @@ export interface ManifestFileEntry {
 	chunkCount: number;
 	sourceType: ChunkSourceType;
 	scannedPages?: number[];
+	cloudDeny?: boolean;
 }
 
 export interface IndexManifest {
 	version: 1;
+	schema_version?: number;
+	signature?: IndexEmbeddingSignature;
 	updatedAt: string;
 	files: Record<string, ManifestFileEntry>;
 }
@@ -41,6 +62,7 @@ export interface IndexedChunkRecord {
 	chunkIndex: number;
 	eventId: string | null;
 	supersedes: string | null;
+	cloudDeny?: boolean;
 }
 
 export interface ScoredChunkHit {
@@ -60,7 +82,17 @@ export interface MetadataFilter {
 export interface SyncIndexOptions {
 	fullRebuild?: boolean;
 	pdfOptions?: PdfExtractOptions;
+	officeOptions?: OfficeExtractOptions;
 	embedBatchSize?: number;
+	/** Persist manifest.json after every N newly indexed files for /setup crash-resume (PA-MEM-04). */
+	persistEveryBatch?: number;
+	/** Optional cap on files processed in this call (useful for resumable batch runs & tests). */
+	maxFilesToIndex?: number;
+	/** Current embedding/reranker/tokenizer/chunking signature (PA-NFR-03). */
+	signature?: IndexEmbeddingSignature;
+	/** Directory-level cloud: deny policy (PA-SEC-07). */
+	cloudBoundary?: CloudBoundaryConfig;
+	onProgress?: (done: number, total: number) => void;
 }
 
 export interface SyncIndexResult {
@@ -69,6 +101,9 @@ export interface SyncIndexResult {
 	removedFiles: number;
 	totalChunks: number;
 	scannedPdfNotices: Array<{ relPath: string; pages: number[] }>;
+	unsupportedFiles?: string[];
+	remainingUnindexedFiles?: number;
+	signatureInvalidated?: boolean;
 	warnings: string[];
 }
 
@@ -188,12 +223,19 @@ export class HybridIndexStore {
 				chunk_index INTEGER NOT NULL,
 				event_id TEXT,
 				supersedes TEXT,
+				cloud_deny INTEGER NOT NULL DEFAULT 0,
 				vector_blob BLOB,
 				vector_dim INTEGER NOT NULL DEFAULT 0
 			);
 			CREATE INDEX IF NOT EXISTS idx_chunks_doc_path ON chunks(doc_path);
 			CREATE INDEX IF NOT EXISTS idx_chunks_source_type ON chunks(source_type);
 		`);
+		// Backfill cloud_deny column for pre-existing local SQLite databases.
+		try {
+			this.vectorsDb.exec("ALTER TABLE chunks ADD COLUMN cloud_deny INTEGER NOT NULL DEFAULT 0");
+		} catch {
+			// Column already exists.
+		}
 	}
 
 	/** Close both SQLite connections cleanly (important on Windows before removing files). */
@@ -225,13 +267,20 @@ export class HybridIndexStore {
 	/** Read index/manifest.json (returns empty manifest when missing). */
 	readManifest(): IndexManifest {
 		if (!existsSync(this.manifestPath)) {
-			return { version: 1, updatedAt: new Date(0).toISOString(), files: {} };
+			return {
+				version: 1,
+				schema_version: CURRENT_SCHEMA_VERSIONS.index_manifest,
+				updatedAt: new Date(0).toISOString(),
+				files: {},
+			};
 		}
 		try {
 			const parsed = JSON.parse(readFileSync(this.manifestPath, "utf8")) as Partial<IndexManifest>;
 			if (parsed && parsed.version === 1 && parsed.files && typeof parsed.files === "object") {
 				return {
 					version: 1,
+					schema_version: parsed.schema_version ?? 1,
+					signature: parsed.signature,
 					updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
 					files: parsed.files,
 				};
@@ -239,7 +288,26 @@ export class HybridIndexStore {
 		} catch {
 			// Rebuild manifest cleanly if corrupted.
 		}
-		return { version: 1, updatedAt: new Date(0).toISOString(), files: {} };
+		return {
+			version: 1,
+			schema_version: CURRENT_SCHEMA_VERSIONS.index_manifest,
+			updatedAt: new Date(0).toISOString(),
+			files: {},
+		};
+	}
+
+	/** Check whether the stored vector index signature matches current embedding/reranker/chunking versions (PA-NFR-03). */
+	checkSignatureValidity(
+		current: IndexEmbeddingSignature,
+	): { valid: true } | { valid: false; reason: string; changedFields: string[] } {
+		const manifest = this.readManifest();
+		if (Object.keys(manifest.files).length === 0) {
+			return { valid: true };
+		}
+		const check = checkIndexSignatureCompatibility(manifest.signature, current);
+		return check.compatible
+			? { valid: true }
+			: { valid: false, reason: check.reason, changedFields: check.changedFields };
 	}
 
 	/** Persist index/manifest.json to disk. */
@@ -259,8 +327,8 @@ export class HybridIndexStore {
 			INSERT INTO chunks (
 				chunk_id, doc_path, source_type, title, section, page_start, page_end,
 				tags_json, entities_json, updated_at, context_prefix, content, chunk_index,
-				event_id, supersedes, vector_blob, vector_dim
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				event_id, supersedes, cloud_deny, vector_blob, vector_dim
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`);
 
 		for (let i = 0; i < chunks.length; i++) {
@@ -288,6 +356,7 @@ export class HybridIndexStore {
 				chunk.chunkIndex,
 				chunk.eventId,
 				chunk.supersedes,
+				chunk.cloudDeny ? 1 : 0,
 				blob,
 				dim,
 			);
@@ -338,7 +407,7 @@ export class HybridIndexStore {
 		const rows = this.vectorsDb!.prepare(
 			`SELECT chunk_id, doc_path, source_type, title, section, page_start, page_end,
 				        tags_json, entities_json, updated_at, context_prefix, content, chunk_index,
-				        event_id, supersedes, vector_blob, vector_dim
+				        event_id, supersedes, cloud_deny, vector_blob, vector_dim
 				 FROM chunks WHERE vector_dim = ?`,
 		).all(queryEmbedding.length) as unknown as RawChunkRow[];
 
@@ -364,135 +433,215 @@ export class HybridIndexStore {
 	}
 
 	/**
-	 * Synchronize the local hybrid index incrementally against Layer 1 (raw_pdfs) and Layer 2 (notes + events)
-	 * using SHA-256 comparison in index/manifest.json. Pass fullRebuild=true to wipe and rebuild from scratch.
+	 * Synchronize the local hybrid index incrementally under a single-writer cross-process lock (PA-NFR-02).
+	 * Supports multi-format docs (PA-MEM-05), cloud:deny propagation (PA-SEC-07), signature checks (PA-NFR-03),
+	 * and batch checkpoint resume (PA-MEM-04).
 	 */
 	async syncWorkspace(
 		workspace: WorkspacePaths,
 		modelClient: RagModelClient | undefined,
 		options: SyncIndexOptions = {},
 	): Promise<SyncIndexResult> {
-		if (options.fullRebuild) {
-			this.resetIndexFiles();
-		}
-		this.open();
+		return withFileLock(this.manifestPath, async (lockHandle) => {
+			const currentSignature: IndexEmbeddingSignature = options.signature ?? {
+				embedModel: DEFAULT_OLLAMA_CONFIG.embedModel,
+				rerankModel: DEFAULT_OLLAMA_CONFIG.rerankModel,
+				tokenizerVersion: CURRENT_TOKENIZER_VERSION,
+				chunkParamsVersion: CURRENT_CHUNK_PARAMS_VERSION,
+			};
+			const cloudBoundary: CloudBoundaryConfig = options.cloudBoundary ?? DEFAULT_CLOUD_BOUNDARY_CONFIG;
 
-		const manifest = this.readManifest();
-		const nextFiles: Record<string, ManifestFileEntry> = {};
-		const scannedPdfNotices: Array<{ relPath: string; pages: number[] }> = [];
-		const warnings: string[] = [];
+			let signatureInvalidated = false;
+			const warnings: string[] = [];
 
-		let indexedFiles = 0;
-		let skippedFiles = 0;
-		const seenPaths = new Set<string>();
-
-		// 1. Collect Markdown notes, PDFs, and Layer 2 memory event JSONL files.
-		const sources = collectWorkspaceSourceFiles(workspace);
-
-		for (const source of sources) {
-			seenPaths.add(source.relPath);
-			const rawBytes = readFileSync(source.absPath);
-			const sha256 = createHash("sha256").update(rawBytes).digest("hex");
-			const mtimeMs = statSync(source.absPath).mtimeMs;
-			const prev = manifest.files[source.relPath];
-
-			if (!options.fullRebuild && prev && prev.sha256 === sha256) {
-				nextFiles[source.relPath] = prev;
-				if (prev.scannedPages && prev.scannedPages.length > 0) {
-					scannedPdfNotices.push({ relPath: source.relPath, pages: prev.scannedPages });
+			if (!options.fullRebuild) {
+				const sigCheck = this.checkSignatureValidity(currentSignature);
+				if (!sigCheck.valid) {
+					signatureInvalidated = true;
+					warnings.push(sigCheck.reason);
 				}
-				skippedFiles += 1;
-				continue;
 			}
 
-			let chunks: DocumentChunk[] = [];
-			let scannedPages: number[] = [];
-
-			try {
-				if (source.sourceType === "markdown") {
-					const text = rawBytes.toString("utf8");
-					const parsed = parseMarkdownDocument(text, source.relPath, new Date(mtimeMs).toISOString());
-					chunks = chunkDocument(parsed);
-				} else if (source.sourceType === "pdf") {
-					const parsed = parsePdfDocument(
-						source.absPath,
-						source.relPath,
-						new Date(mtimeMs).toISOString(),
-						options.pdfOptions,
-					);
-					scannedPages = parsed.scannedPages;
-					if (scannedPages.length > 0) {
-						scannedPdfNotices.push({ relPath: source.relPath, pages: scannedPages });
-					}
-					chunks = chunkDocument(parsed);
-				} else {
-					// Layer 2 memory events JSONL
-					const lines = rawBytes.toString("utf8").split(/\r?\n/);
-					let idx = 0;
-					for (const line of lines) {
-						const trimmed = line.trim();
-						if (!trimmed) continue;
-						const parsedEvt = validateMemoryEvent(JSON.parse(trimmed), `${source.relPath}#L${idx + 1}`);
-						chunks.push(chunkMemoryEvent(parsedEvt, source.relPath, idx));
-						idx += 1;
-					}
-				}
-			} catch (error) {
-				warnings.push(
-					`Failed to parse ${source.relPath}: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				continue;
+			if (options.fullRebuild) {
+				this.resetIndexFiles();
 			}
+			this.open();
 
-			let embeddings: Float32Array[] | undefined;
-			if (modelClient && chunks.length > 0) {
+			const manifest = this.readManifest();
+			const nextFiles: Record<string, ManifestFileEntry> = { ...manifest.files };
+			const scannedPdfNotices: Array<{ relPath: string; pages: number[] }> = [];
+
+			let indexedFiles = 0;
+			let skippedFiles = 0;
+			let remainingUnindexedFiles = 0;
+			const seenPaths = new Set<string>();
+
+			const { files: sources, unsupportedFiles } = collectWorkspaceSourceFiles(workspace);
+			const totalSources = sources.length;
+			let processedCount = 0;
+
+			for (const source of sources) {
+				seenPaths.add(source.relPath);
+				const rawBytes = readFileSync(source.absPath);
+				const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+				const mtimeMs = statSync(source.absPath).mtimeMs;
+				const prev = manifest.files[source.relPath];
+
+				if (!options.fullRebuild && prev && prev.sha256 === sha256) {
+					nextFiles[source.relPath] = prev;
+					if (prev.scannedPages && prev.scannedPages.length > 0) {
+						scannedPdfNotices.push({ relPath: source.relPath, pages: prev.scannedPages });
+					}
+					skippedFiles += 1;
+					processedCount += 1;
+					continue;
+				}
+
+				if (options.maxFilesToIndex !== undefined && indexedFiles >= options.maxFilesToIndex) {
+					remainingUnindexedFiles += 1;
+					continue;
+				}
+
+				let chunks: DocumentChunk[] = [];
+				let scannedPages: number[] = [];
+				let docCloudDeny = isCloudDeniedDocument(source.relPath, cloudBoundary, false);
+
 				try {
-					embeddings = await embedInBatches(
-						modelClient,
-						chunks.map((c) => c.indexedText),
-						options.embedBatchSize ?? 32,
-					);
+					if (source.sourceType === "markdown") {
+						const text = rawBytes.toString("utf8");
+						const parsed = parseMarkdownDocument(text, source.relPath, new Date(mtimeMs).toISOString());
+						docCloudDeny = isCloudDeniedDocument(source.relPath, cloudBoundary, parsed.cloudDeny);
+						parsed.cloudDeny = docCloudDeny;
+						chunks = chunkDocument(parsed);
+					} else if (source.sourceType === "pdf") {
+						const parsed = parsePdfDocument(
+							source.absPath,
+							source.relPath,
+							new Date(mtimeMs).toISOString(),
+							options.pdfOptions,
+						);
+						parsed.cloudDeny = docCloudDeny;
+						scannedPages = parsed.scannedPages;
+						if (scannedPages.length > 0) {
+							scannedPdfNotices.push({ relPath: source.relPath, pages: scannedPages });
+						}
+						chunks = chunkDocument(parsed);
+					} else if (source.sourceType === "html") {
+						const parsed = parseHtmlClipDocument(
+							rawBytes.toString("utf8"),
+							source.relPath,
+							new Date(mtimeMs).toISOString(),
+						);
+						parsed.cloudDeny = docCloudDeny;
+						chunks = chunkDocument(parsed);
+					} else if (
+						source.sourceType === "docx" ||
+						source.sourceType === "pptx" ||
+						source.sourceType === "epub"
+					) {
+						const parsed = parseOfficeDocument(
+							source.absPath,
+							source.relPath,
+							new Date(mtimeMs).toISOString(),
+							options.officeOptions,
+						);
+						parsed.cloudDeny = docCloudDeny;
+						chunks = chunkDocument(parsed);
+					} else if (source.sourceType === "image") {
+						const parsed = parseImageNoteDocument(source.relPath, new Date(mtimeMs).toISOString());
+						parsed.cloudDeny = docCloudDeny;
+						scannedPages = parsed.scannedPages;
+						chunks = chunkDocument(parsed);
+					} else {
+						const lines = rawBytes.toString("utf8").split(/\r?\n/);
+						let idx = 0;
+						for (const line of lines) {
+							const trimmed = line.trim();
+							if (!trimmed) continue;
+							const parsedEvt = validateMemoryEvent(JSON.parse(trimmed), `${source.relPath}#L${idx + 1}`);
+							chunks.push(chunkMemoryEvent(parsedEvt, source.relPath, idx));
+							idx += 1;
+						}
+					}
 				} catch (error) {
 					warnings.push(
-						`Embedding failed for ${source.relPath} (indexed BM25-only): ${error instanceof Error ? error.message : String(error)}`,
+						`Failed to parse ${source.relPath}: ${error instanceof Error ? error.message : String(error)}`,
 					);
+					continue;
+				}
+
+				let embeddings: Float32Array[] | undefined;
+				if (modelClient && chunks.length > 0) {
+					try {
+						embeddings = await embedInBatches(
+							modelClient,
+							chunks.map((c) => c.indexedText),
+							options.embedBatchSize ?? 32,
+						);
+					} catch (error) {
+						warnings.push(
+							`Embedding failed for ${source.relPath} (indexed BM25-only): ${error instanceof Error ? error.message : String(error)}`,
+						);
+					}
+				}
+
+				this.upsertDocumentChunks(source.relPath, chunks, embeddings);
+				nextFiles[source.relPath] = {
+					sha256,
+					mtimeMs,
+					chunkCount: chunks.length,
+					sourceType: source.sourceType,
+					scannedPages: scannedPages.length > 0 ? scannedPages : undefined,
+					cloudDeny: docCloudDeny || undefined,
+				};
+				indexedFiles += 1;
+				processedCount += 1;
+				lockHandle.refreshHeartbeat();
+				options.onProgress?.(processedCount, totalSources);
+
+				if (options.persistEveryBatch && indexedFiles % options.persistEveryBatch === 0) {
+					this.writeManifest({
+						version: 1,
+						schema_version: CURRENT_SCHEMA_VERSIONS.index_manifest,
+						signature: currentSignature,
+						updatedAt: new Date().toISOString(),
+						files: nextFiles,
+					});
 				}
 			}
 
-			this.upsertDocumentChunks(source.relPath, chunks, embeddings);
-			nextFiles[source.relPath] = {
-				sha256,
-				mtimeMs,
-				chunkCount: chunks.length,
-				sourceType: source.sourceType,
-				scannedPages: scannedPages.length > 0 ? scannedPages : undefined,
-			};
-			indexedFiles += 1;
-		}
-
-		// 2. Remove stale documents no longer present on disk.
-		let removedFiles = 0;
-		for (const oldPath of Object.keys(manifest.files)) {
-			if (!seenPaths.has(oldPath)) {
-				this.deleteDocumentChunks(oldPath);
-				removedFiles += 1;
+			// Remove stale documents only on complete scans (not capped batch runs).
+			let removedFiles = 0;
+			if (remainingUnindexedFiles === 0) {
+				for (const oldPath of Object.keys(nextFiles)) {
+					if (!seenPaths.has(oldPath)) {
+						this.deleteDocumentChunks(oldPath);
+						delete nextFiles[oldPath];
+						removedFiles += 1;
+					}
+				}
 			}
-		}
 
-		this.writeManifest({
-			version: 1,
-			updatedAt: new Date().toISOString(),
-			files: nextFiles,
+			this.writeManifest({
+				version: 1,
+				schema_version: CURRENT_SCHEMA_VERSIONS.index_manifest,
+				signature: currentSignature,
+				updatedAt: new Date().toISOString(),
+				files: nextFiles,
+			});
+
+			return {
+				indexedFiles,
+				skippedFiles,
+				removedFiles,
+				totalChunks: this.countChunks(),
+				scannedPdfNotices,
+				unsupportedFiles,
+				remainingUnindexedFiles,
+				signatureInvalidated,
+				warnings,
+			};
 		});
-
-		return {
-			indexedFiles,
-			skippedFiles,
-			removedFiles,
-			totalChunks: this.countChunks(),
-			scannedPdfNotices,
-			warnings,
-		};
 	}
 
 	private getChunksByIds(ids: readonly string[]): Map<string, IndexedChunkRecord> {
@@ -502,7 +651,7 @@ export class HybridIndexStore {
 		const rows = this.vectorsDb!.prepare(
 			`SELECT chunk_id, doc_path, source_type, title, section, page_start, page_end,
 				        tags_json, entities_json, updated_at, context_prefix, content, chunk_index,
-				        event_id, supersedes
+				        event_id, supersedes, cloud_deny
 				 FROM chunks WHERE chunk_id IN (${placeholders})`,
 		).all(...ids) as unknown as RawChunkRow[];
 		for (const row of rows) {
@@ -528,6 +677,7 @@ interface RawChunkRow {
 	chunk_index: number;
 	event_id: string | null;
 	supersedes: string | null;
+	cloud_deny?: number;
 	vector_blob?: Uint8Array | null;
 	vector_dim?: number;
 }
@@ -538,20 +688,43 @@ interface DiscoveredSourceFile {
 	sourceType: ChunkSourceType;
 }
 
-function collectWorkspaceSourceFiles(workspace: WorkspacePaths): DiscoveredSourceFile[] {
+const IMAGE_NOTE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+function collectWorkspaceSourceFiles(workspace: WorkspacePaths): {
+	files: DiscoveredSourceFile[];
+	unsupportedFiles: string[];
+} {
 	const files: DiscoveredSourceFile[] = [];
+	const unsupportedFiles: string[] = [];
 
 	walkFiles(workspace.notesDir, (absPath) => {
 		const ext = extname(absPath).toLowerCase();
-		if (ext !== ".md" && ext !== ".markdown") return;
 		const rel = toRelPath(workspace.root, workspace.notesDir, "knowledge/notes", absPath);
-		files.push({ absPath, relPath: rel, sourceType: "markdown" });
+		if (ext === ".md" || ext === ".markdown") {
+			files.push({ absPath, relPath: rel, sourceType: "markdown" });
+		} else if (ext === ".docx") {
+			files.push({ absPath, relPath: rel, sourceType: "docx" });
+		} else if (ext === ".pptx") {
+			files.push({ absPath, relPath: rel, sourceType: "pptx" });
+		} else if (ext === ".html" || ext === ".htm") {
+			files.push({ absPath, relPath: rel, sourceType: "html" });
+		} else if (ext === ".epub") {
+			files.push({ absPath, relPath: rel, sourceType: "epub" });
+		} else if (IMAGE_NOTE_EXTS.has(ext)) {
+			files.push({ absPath, relPath: rel, sourceType: "image" });
+		} else {
+			unsupportedFiles.push(rel);
+		}
 	});
 
 	walkFiles(workspace.rawPdfsDir, (absPath) => {
-		if (extname(absPath).toLowerCase() !== ".pdf") return;
+		const ext = extname(absPath).toLowerCase();
 		const rel = toRelPath(workspace.root, workspace.rawPdfsDir, "evidence/raw_pdfs", absPath);
-		files.push({ absPath, relPath: rel, sourceType: "pdf" });
+		if (ext === ".pdf") {
+			files.push({ absPath, relPath: rel, sourceType: "pdf" });
+		} else {
+			unsupportedFiles.push(rel);
+		}
 	});
 
 	walkFiles(workspace.eventsDir, (absPath) => {
@@ -561,7 +734,8 @@ function collectWorkspaceSourceFiles(workspace: WorkspacePaths): DiscoveredSourc
 	});
 
 	files.sort((a, b) => a.relPath.localeCompare(b.relPath));
-	return files;
+	unsupportedFiles.sort((a, b) => a.localeCompare(b));
+	return { files, unsupportedFiles };
 }
 
 function walkFiles(dir: string, onFile: (absPath: string) => void): void {
@@ -603,6 +777,7 @@ function rowToChunkRecord(row: RawChunkRow): IndexedChunkRecord {
 		chunkIndex: row.chunk_index,
 		eventId: row.event_id,
 		supersedes: row.supersedes,
+		cloudDeny: row.cloud_deny === 1,
 	};
 }
 

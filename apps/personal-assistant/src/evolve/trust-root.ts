@@ -17,7 +17,20 @@ export interface TrustRootValidationResult {
 }
 
 const IMMUTABLE_TRUST_ROOT_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
-	{ pattern: /(?:^|\/)src\/security(?:\/|$)/i, label: "src/security/（四层安全护栏与 Sidecar 规则）" },
+	{ pattern: /(?:^|\/)src\/security(?:\/|$)/i, label: "src/security/（四层安全护栏、出站域控与 Sidecar 规则）" },
+	{ pattern: /(?:^|\/)src\/secrets(?:\/|$)/i, label: "src/secrets/（DPAPI 本地加密凭据模块）" },
+	{
+		pattern: /(?:^|\/)src\/extensibility\/user-hooks/i,
+		label: "src/extensibility/user-hooks（用户钩子哈希校验与单向收紧逻辑）",
+	},
+	{
+		pattern: /(?:^|\/)assistant\.config(?:\.example)?\.json$/i,
+		label: "assistant.config.json（用户钩子配置与出站域名策略）",
+	},
+	{
+		pattern: /(?:^|\/)(?:\.pi\/)?(?:egress|domain-policy|user-hooks|hooks\.json)/i,
+		label: "用户钩子配置或出站域名策略文件",
+	},
 	{ pattern: /(?:^|\/)src\/evolve\/trust-root/i, label: "src/evolve/trust-root（不可自改可信根校验器）" },
 	{ pattern: /(?:^|\/)evals\/golden(?:\/|$)/i, label: "evals/golden/（第 7 章黄金评估集）" },
 	{ pattern: /(?:^|\/)evals\/(?:agent|rag)(?:\/|$)/i, label: "evals/（评估断言与评判脚本）" },

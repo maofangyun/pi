@@ -31,6 +31,7 @@ export interface SidecarReviewResult {
 	decision: "allow" | "confirm" | "block";
 	risk: "low" | "medium" | "high";
 	reason: string;
+	failClosed?: boolean;
 }
 
 export type SidecarReviewerFn = (payload: SidecarReviewPayload) => Promise<SidecarReviewResult>;
@@ -39,6 +40,7 @@ export interface AttachSidecarOptions {
 	reviewer?: SidecarReviewerFn;
 	fetchFn?: typeof fetch;
 	maxConsecutiveRejections?: number;
+	getActiveRunId?: () => string | undefined;
 }
 
 const DEFAULT_MAX_SIDECAR_REJECTIONS = 3;
@@ -227,17 +229,23 @@ export function createOllamaSidecarReviewer(
 			if (!res.ok) {
 				return {
 					decision: "confirm",
-					risk: "medium",
-					reason: `本地 Ollama Sidecar 返回 HTTP ${res.status}，降级请求人工确认`,
+					risk: "high",
+					reason: `Fail-Closed (SEC-010): 本地 Ollama Sidecar 返回 HTTP ${res.status}，强制升级人工确认/阻断`,
+					failClosed: true,
 				};
 			}
 
 			const body = (await res.json()) as { response?: string };
-			const parsed = JSON.parse(body.response ?? "{}") as Partial<SidecarReviewResult>;
-			const decision =
-				parsed.decision === "allow" || parsed.decision === "confirm" || parsed.decision === "block"
-					? parsed.decision
-					: "confirm";
+			const parsed = JSON.parse(body.response ?? "") as Partial<SidecarReviewResult>;
+			if (parsed.decision !== "allow" && parsed.decision !== "confirm" && parsed.decision !== "block") {
+				return {
+					decision: "confirm",
+					risk: "high",
+					reason: "Fail-Closed (SEC-010): 本地 Ollama Sidecar 返回非法判定格式，拒绝静默放行",
+					failClosed: true,
+				};
+			}
+			const decision = parsed.decision;
 			const risk =
 				parsed.risk === "low" || parsed.risk === "medium" || parsed.risk === "high"
 					? parsed.risk
@@ -256,8 +264,9 @@ export function createOllamaSidecarReviewer(
 		} catch (error) {
 			return {
 				decision: "confirm",
-				risk: "medium",
-				reason: `本地 Ollama Sidecar 不可用（${error instanceof Error ? error.message : String(error)}），降级人工确认`,
+				risk: "high",
+				reason: `Fail-Closed (SEC-010): 本地 Ollama Sidecar 不可达或超时（${error instanceof Error ? error.message : String(error)}），强制升级人工确认/阻断`,
+				failClosed: true,
 			};
 		}
 	};
@@ -286,9 +295,33 @@ export function attachSidecarSecurityGuard(
 
 		const input = event.input as Record<string, unknown>;
 		const commandText = typeof input.command === "string" ? input.command : undefined;
+		const targetPath = typeof input.path === "string" ? input.path : undefined;
+		const targetScope = targetPath ?? ctx.cwd;
+		const activeRunId = options.getActiveRunId?.();
 		const reasons: string[] = [];
 		let needsConfirmation = false;
 		let sidecarBlocked = false;
+
+		// 0. If caller supplies an existing approval_id, enforce strict parameter-binding verification (SEC-004).
+		const suppliedApprovalId =
+			typeof input.approval_id === "string" && input.approval_id.trim().length > 0
+				? input.approval_id.trim()
+				: undefined;
+		const bindingArgs = stripApprovalMeta(input);
+		if (suppliedApprovalId) {
+			const check = hitlStore.verifyApprovalTicket(suppliedApprovalId, {
+				tool: event.toolName,
+				args: bindingArgs,
+				targetScope,
+				runId: activeRunId,
+			});
+			if (check.valid) {
+				breaker.recordAllow();
+				return undefined;
+			}
+			needsConfirmation = true;
+			reasons.push(check.reason);
+		}
 
 		// 1. Layer 3 deterministic command semantic analysis (always on for shell tools).
 		if (isShellTool && commandText) {
@@ -299,7 +332,7 @@ export function attachSidecarSecurityGuard(
 			}
 		}
 
-		// 2. Layer 4 context-isolated Ollama Sidecar review (controlled by ablation flag features.sidecar).
+		// 2. Layer 4 context-isolated Ollama Sidecar review with strict Fail-Closed error handling (SEC-010, TLS-008).
 		if (runtime.config.features.sidecar && isShellTool) {
 			if (breaker.isTripped()) {
 				return {
@@ -308,8 +341,18 @@ export function attachSidecarSecurityGuard(
 				};
 			}
 
-			const payload = buildSidecarPayload(event.toolName, input, ctx.cwd, runtime.workspace);
-			const verdict = await reviewer(payload);
+			const payload = buildSidecarPayload(event.toolName, bindingArgs, ctx.cwd, runtime.workspace);
+			let verdict: SidecarReviewResult;
+			try {
+				verdict = await reviewer(payload);
+			} catch (error) {
+				verdict = {
+					decision: "confirm",
+					risk: "high",
+					reason: `Fail-Closed (SEC-010): Sidecar 策略钩子异常（${error instanceof Error ? error.message : String(error)}），强制阻断或升级人工确认`,
+					failClosed: true,
+				};
+			}
 
 			if (verdict.decision === "block") {
 				sidecarBlocked = true;
@@ -318,6 +361,9 @@ export function attachSidecarSecurityGuard(
 			} else if (verdict.decision === "confirm") {
 				needsConfirmation = true;
 				reasons.push(`Sidecar 建议确认(${verdict.risk}): ${verdict.reason}`);
+			} else if (verdict.decision !== "allow") {
+				needsConfirmation = true;
+				reasons.push("Fail-Closed (SEC-010): Sidecar 返回未知判定，强制升级人工确认");
 			}
 		}
 
@@ -331,6 +377,9 @@ export function attachSidecarSecurityGuard(
 			if (tripped) {
 				hitlStore.record({
 					sessionId: ctx.sessionManager.getSessionId(),
+					runId: activeRunId,
+					tool: event.toolName,
+					targetScope,
 					kind: "security_confirm",
 					actionSummary: `Sidecar 连续拒绝触发熔断: ${reasons.join("；")}`,
 					approved: false,
@@ -345,14 +394,18 @@ export function attachSidecarSecurityGuard(
 			}
 		}
 
-		// 3. Layer 3 two-stage confirmation via HITL audit store.
+		// 3. Layer 3 two-stage confirmation via parameter-bound HITL approval ticket (fail-closed when non-interactive).
 		const decision = await hitlStore.promptForApproval(ctx, {
 			sessionId: ctx.sessionManager.getSessionId(),
+			runId: activeRunId,
+			tool: event.toolName,
+			args: bindingArgs,
+			targetScope,
 			kind: "security_confirm",
 			actionSummary: reasons.join("；") || `高风险工具调用 ${event.toolName}`,
 			riskLevel: "high",
 			commandPreview: commandText,
-			affectedPaths: typeof input.path === "string" ? [input.path] : undefined,
+			affectedPaths: targetPath ? [targetPath] : undefined,
 		});
 
 		if (!decision.approved) {
@@ -367,4 +420,13 @@ export function attachSidecarSecurityGuard(
 	});
 
 	return breaker;
+}
+
+function stripApprovalMeta(input: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(input)) {
+		if (k === "approval_id" || k === "idempotency_key" || k === "idempotencyKey") continue;
+		out[k] = v;
+	}
+	return out;
 }
