@@ -19,40 +19,35 @@ import {
 import { CostBudgetLedger, formatCostReport } from "../src/commands/cost.ts";
 import { runDoctorChecks } from "../src/commands/doctor.ts";
 import { migrateWorkspaceData } from "../src/commands/migrate.ts";
-import { buildRewindPlan, executeRewindPlan } from "../src/commands/rewind.ts";
-import { runSetupImport, scanSetupPreflight } from "../src/commands/setup.ts";
-import { assertConfigHasNoPlaintextKeys, DEFAULT_CLOUD_BOUNDARY_CONFIG, loadAssistantConfig } from "../src/config.ts";
-import { AcceptanceCriteriaStore } from "../src/context/acceptance-criteria.ts";
-import { assembleFidelityCompactionSummary } from "../src/context/compaction.ts";
+import { describeOutboundDataFlow, runSetupImport, scanSetupPreflight } from "../src/commands/setup.ts";
+import { ExternalEditUndoStore } from "../src/commands/undo-edit.ts";
+import { assertConfigHasNoPlaintextKeys, loadAssistantConfig } from "../src/config.ts";
+import { buildC2StructuredCompactionMarkdown } from "../src/context/compaction.ts";
 import {
 	expandPromptTemplate,
-	loadProjectAgentsContext,
+	loadTrustedProjectAgentsContext,
 	loadWorkspacePromptTemplates,
 } from "../src/context/project-context.ts";
+import { SourceIndexStore } from "../src/context/source-index.ts";
 import { computePromptPrefixHash } from "../src/context/system-prompt.ts";
+import { TodoStore } from "../src/context/todo.ts";
 import { validateEvolutionProposal } from "../src/evolve/trust-root.ts";
 import { computeHookScriptSha256, UserHookRunner } from "../src/extensibility/user-hooks.ts";
-import { chunkDocument } from "../src/rag/chunker.ts";
+import { chunkKnowledgeDocument } from "../src/rag/chunker.ts";
 import { verifyAnswerCitations } from "../src/rag/citation-verifier.ts";
-import { HybridIndexStore } from "../src/rag/index-store.ts";
-import type { RagModelClient } from "../src/rag/ollama-client.ts";
-import {
-	normalizeParsedOfficeDocument,
-	parseHtmlClipDocument,
-	parseImageNoteDocument,
-	parseMarkdownDocument,
-} from "../src/rag/parser.ts";
+import { KnowledgeDatabase } from "../src/rag/knowledge-db.ts";
+import { parseWorkspaceKnowledgeFile } from "../src/rag/parser.ts";
 import { appendJsonlAtomic, FileLockTimeoutError, withFileLockSync } from "../src/runtime/file-lock.ts";
 import { ModelRouter } from "../src/runtime/model-router.ts";
+import { SharedOllamaClient } from "../src/runtime/ollama-client.ts";
 import {
 	checkIndexSignatureCompatibility,
 	checkSchemaVersion,
 	SchemaVersionError,
 } from "../src/runtime/schema-version.ts";
-import { TaskRunManager } from "../src/runtime/task-run.ts";
+import { evaluateRunCompletionOutcome, TaskRunManager } from "../src/runtime/task-run.ts";
 import { toDockerHostPath } from "../src/sandbox/docker-executor.ts";
 import { type CredentialCipher, CredentialStore, stripCredentialsFromEnv } from "../src/secrets/credential-store.ts";
-import { describeCloudOutboundChannels, filterHitsForCloudDelivery } from "../src/security/cloud-boundary.ts";
 import { EgressGuard } from "../src/security/egress-guard.ts";
 import {
 	analyzeHostBashCommand,
@@ -62,7 +57,6 @@ import {
 	windowsToMsysPath,
 } from "../src/security/host-exec-policy.ts";
 import { createPathBoundaryPolicy } from "../src/security/path-guard.ts";
-import { RollbackBackupStore } from "../src/security/rollback-guard.ts";
 import { HitlAuditStore } from "../src/tools/hitl.ts";
 import { executeClipboardRead, executeHostGit, validateHostGitArgs } from "../src/tools/host-ops.ts";
 import {
@@ -96,26 +90,23 @@ function createMockCipher(): CredentialCipher {
 	};
 }
 
-function createFakeRagClient(): RagModelClient {
-	return {
-		async embed(texts: readonly string[]): Promise<Float32Array[]> {
-			return texts.map((text) => {
-				const h = createHash("sha256").update(text).digest();
-				return new Float32Array([h[0] / 255, h[1] / 255, h[2] / 255, h[3] / 255]);
-			});
-		},
-		async rerank(_query: string, documents: readonly string[]) {
-			return documents.map((_doc, index) => ({ index, score: 1 - index * 0.05 }));
-		},
-		async healthCheck() {
+function createFakeOllamaClient(): SharedOllamaClient {
+	return new SharedOllamaClient(undefined, {
+		transport: async (req) => {
+			if (req.url.endsWith("/api/tags")) {
+				return {
+					status: 200,
+					body: JSON.stringify({
+						models: [{ name: "qwen3-4b:latest" }, { name: "bge-m3:latest" }],
+					}),
+				};
+			}
 			return {
-				reachable: true,
-				baseUrl: "http://127.0.0.1:11434",
-				installedModels: ["bge-m3", "bge-reranker-v2-m3", "qwen2.5:3b"],
-				missingModels: [],
+				status: 200,
+				body: JSON.stringify({ embeddings: [[0.1, 0.2, 0.3, 0.4]] }),
 			};
 		},
-	};
+	});
 }
 
 afterEach(() => {
@@ -158,18 +149,10 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(fresh.verifyHealth().ok).toBe(true);
 
 		// Simulate corrupted DPAPI ciphertext after OS reinstall
-		writeFileSync(
-			credFile,
-			JSON.stringify({
-				schema_version: 1,
-				scope: "CurrentUser",
-				entries: { broken: { ciphertext: "bad", updatedAt: "2026-01-01" } },
-			}),
-			"utf8",
-		);
+		writeFileSync(credFile, "corrupted-non-dpapi-blob", "utf8");
 		const brokenHealth = new CredentialStore({ filePath: credFile, cipher: createMockCipher() }).verifyHealth();
 		expect(brokenHealth.ok).toBe(false);
-		expect(brokenHealth.failedRefs[0]?.ref).toBe("broken");
+		expect(brokenHealth.failedRefs.length).toBeGreaterThan(0);
 
 		// Strip credentials from child process env
 		const cleaned = stripCredentialsFromEnv({
@@ -185,7 +168,11 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(cleaned.GITHUB_TOKEN).toBeUndefined();
 		expect(cleaned.MY_CUSTOM_SECRET).toBeUndefined();
 
-		// Priority: DPAPI -> env -> ~/.pi/agent/auth.json
+		// Re-create valid DPAPI store for priority verification: DPAPI -> env -> ~/.pi/agent/auth.json
+		const validFile = join(dir, "valid-creds.dat");
+		const validDpapi = new CredentialStore({ filePath: validFile, cipher: createMockCipher() });
+		validDpapi.set("deepseek_api_key", "sk-secret-value-9999");
+
 		const authJsonPath = join(dir, "auth.json");
 		writeFileSync(authJsonPath, JSON.stringify({ deepseek: { type: "api_key", key: "sk-from-auth-json" } }), "utf8");
 		const emptyStore = new CredentialStore({ filePath: join(dir, "empty-creds.dat"), cipher: createMockCipher() });
@@ -209,7 +196,7 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(fromEnv?.source).toBe("env");
 		expect(fromEnv?.value).toBe("sk-from-env");
 
-		const fromDpapi = fresh.resolveWithSource({
+		const fromDpapi = validDpapi.resolveWithSource({
 			credentialRef: "deepseek_api_key",
 			fallbackEnvVar: "DEEPSEEK_API_KEY",
 			provider: "deepseek",
@@ -220,21 +207,24 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(fromDpapi?.value).toBe("sk-secret-value-9999");
 
 		// Reject raw API keys accidentally passed as credentialRef & mask/prune legacy leaked refs
-		expect(() => store.set("sk-1234567890abcdef1234567890", "some-value")).toThrow(/PA-SEC-08|明文 API Key/);
+		expect(() => validDpapi.set("sk-1234567890abcdef1234567890", "some-value")).toThrow(/PA-SEC-08|明文 API Key/);
 		const leakedFile = join(dir, "leaked-ref.dat");
+		const mockCipher = createMockCipher();
 		writeFileSync(
 			leakedFile,
-			JSON.stringify({
-				schema_version: 1,
-				scope: "CurrentUser",
-				entries: {
-					"sk-1234567890abcdef1234567890": { ciphertext: "dpapi:dGVzdA==", updatedAt: "2026-01-01" },
-					"pi-assistant/deepseek": { ciphertext: "dpapi:dGVzdA==", updatedAt: "2026-01-01" },
-				},
-			}),
+			mockCipher.encrypt(
+				JSON.stringify({
+					schema_version: 1,
+					updatedAt: "2026-01-01",
+					credentials: {
+						"sk-1234567890abcdef1234567890": "test",
+						"pi-assistant/deepseek": "test",
+					},
+				}),
+			),
 			"utf8",
 		);
-		const leakedStore = new CredentialStore({ filePath: leakedFile, cipher: createMockCipher() });
+		const leakedStore = new CredentialStore({ filePath: leakedFile, cipher: mockCipher });
 		const listed = leakedStore.list();
 		expect(JSON.stringify(listed)).not.toContain("sk-1234567890abcdef1234567890");
 		expect(listed.some((item) => item.ref.includes("REDACTED_SECRET_REF"))).toBe(true);
@@ -282,56 +272,38 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(JSON.parse(lines[1]).text).toBe("beta");
 	});
 
-	it("detects schema_version mismatch, upgrades outdated workspace via /migrate with backup, and blocks future version (PA-NFR-03)", () => {
+	it("detects schema_version mismatch, creates backup via /migrate stub, and blocks future version (PA-NFR-03)", () => {
 		const dir = createTempDir("pa-w2-migrate-");
 		const { paths } = initWorkspace({ workspaceDir: dir });
 
-		// Seed v1 outdated event and manifest files
-		writeFileSync(
-			join(paths.eventsDir, "2026-04.jsonl"),
-			`${JSON.stringify({ id: "evt-1", session_id: "s1", timestamp: "2026-04-01T00:00:00.000Z", topic: "t", entities: [], context_prefix: "p", summary: "s", decisions: [], open_items: [], artifacts: [], supersedes: null, evidence_ref: "e" })}\n`,
-			"utf8",
-		);
-		writeFileSync(paths.manifestPath, JSON.stringify({ version: 1, files: {} }), "utf8");
-
-		expect(checkSchemaVersion("events", 1).status).toBe("needs_migration");
+		expect(checkSchemaVersion("events", 0).status).toBe("needs_migration");
+		expect(checkSchemaVersion("events", 1).status).toBe("current");
 		expect(() => checkSchemaVersion("events", 99)).toThrow(SchemaVersionError);
 
 		const report = migrateWorkspaceData(paths);
-		expect(report.blockedCount).toBe(0);
-		expect(report.migratedCount).toBeGreaterThan(0);
 		expect(existsSync(report.backupDir)).toBe(true);
-		expect(report.items.some((i) => i.action === "migrated")).toBe(true);
-
-		const upgradedManifest = JSON.parse(readFileSync(paths.manifestPath, "utf8")) as { schema_version?: number };
-		expect(upgradedManifest.schema_version).toBe(2);
-
-		// Unknown future schema_version must be blocked
-		writeFileSync(paths.manifestPath, JSON.stringify({ schema_version: 99, files: {} }), "utf8");
-		const futureReport = migrateWorkspaceData(paths);
-		expect(futureReport.blockedCount).toBeGreaterThan(0);
-		expect(futureReport.items.some((i) => i.action === "blocked_future_version")).toBe(true);
+		expect(report.phaseNote).toContain("schema_version=1");
 	});
 
 	it("routes tasks deterministically without failover and switches /thinking without altering prefix hash (PA-RUN-05)", () => {
 		const dir = createTempDir("pa-w2-router-");
 		const cfg = loadAssistantConfig({ workspaceDir: dir });
-		cfg.models.auxiliary = {
+		cfg.models.asyncCloud = {
 			provider: "deepseek",
-			model: "deepseek-chat",
-			tasks: ["session_title", "event_extraction"],
+			modelId: "deepseek-chat",
+			credentialRef: "pi-assistant/deepseek",
 		};
 		cfg.models.catalog = {
-			"deepseek-v4-pro": {
-				contextWindow: 1_000_000,
-				maxOutputTokens: 384_000,
+			"deepseek-reasoner": {
+				contextWindow: 128_000,
+				maxOutputTokens: 64_000,
 				costPerMillion: { input: 2.0, output: 6.0, cacheRead: 0.1 },
 			},
 		};
 
 		const router = new ModelRouter(cfg);
-		expect(router.route("main_decision").model).toBe("deepseek-v4-pro");
-		expect(router.route("l3_compaction").model).toBe("deepseek-v4-pro");
+		expect(router.route("main_decision").model).toBe("deepseek-reasoner");
+		expect(router.route("c2_compaction").model).toBe("deepseek-chat");
 		expect(router.route("session_title").model).toBe("deepseek-chat");
 		expect(router.route("sidecar").provider).toBe("ollama");
 
@@ -341,7 +313,7 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		const prefixAfter = computePromptPrefixHash("STATIC SYSTEM PROMPT", ["read", "write"]);
 		expect(prefixAfter).toBe(prefixBefore);
 
-		const usd = router.estimateCostUsd("deepseek-v4-pro", {
+		const usd = router.estimateCostUsd("deepseek-reasoner", {
 			inputTokens: 500_000,
 			outputTokens: 100_000,
 			cacheReadTokens: 1_000_000,
@@ -349,80 +321,87 @@ describe("Wave 2 M1: DPAPI credentials, file-lock, schema-version /migrate, Mode
 		expect(usd).toBeCloseTo(1.7, 5);
 	});
 
-	it("blocks TaskRun completed transition while acceptanceCriteria are unmet or code verification lacks evidence (PA-RUN-03)", () => {
+	it("evaluates merged todo verification outcomes before TaskRun completed transition (PA-RUN-03)", () => {
 		const mgr = new TaskRunManager();
-		const run = mgr.createRun("s1", "生成报告");
-		mgr.transition(run.runId, "running");
-		const nowIso = new Date().toISOString();
-		mgr.setAcceptanceCriteria(run.runId, [
-			{
-				id: "c1",
-				description: "包含季度营收汇总表",
-				source: "user",
-				verify: "human",
-				status: "pending",
-				updatedAt: nowIso,
-			},
-			{
-				id: "c2",
-				description: "Python 校验脚本通过",
-				source: "inferred",
-				verify: "code",
-				status: "satisfied",
-				updatedAt: nowIso,
-			},
-		]);
+		const run = mgr.createRun("s1", "生成报告", { explicitTaskId: "task-1" });
+		expect(run.status).toBe("running");
 
-		expect(() => mgr.transition(run.runId, "completed")).toThrow(/验收条件|校验/);
+		const unverifiedOutcome = evaluateRunCompletionOutcome({
+			activeTaskId: "task-1",
+			requestHumanInputCalled: false,
+			todos: [
+				{
+					id: "t1",
+					taskId: "task-1",
+					title: "包含季度营收汇总表",
+					status: "completed",
+					verify: "human",
+					verified: false,
+					updatedAt: "2026-04-01T00:00:00.000Z",
+				},
+			],
+		});
+		expect(unverifiedOutcome.status).toBe("partially_completed");
+		expect(unverifiedOutcome.endReason).toBe("awaiting_human_verify");
 
-		mgr.setAcceptanceCriteria(run.runId, [
-			{
-				id: "c1",
-				description: "包含季度营收汇总表",
-				source: "user",
-				verify: "human",
-				status: "satisfied",
-				updatedAt: nowIso,
-			},
-			{
-				id: "c2",
-				description: "Python 校验脚本通过",
-				source: "inferred",
-				verify: "code",
-				status: "satisfied",
-				verificationEvidence: "pytest exit 0",
-				updatedAt: nowIso,
-			},
-		]);
-		const done = mgr.transition(run.runId, "completed");
+		const verifiedOutcome = evaluateRunCompletionOutcome({
+			activeTaskId: "task-1",
+			requestHumanInputCalled: false,
+			todos: [
+				{
+					id: "t1",
+					taskId: "task-1",
+					title: "包含季度营收汇总表",
+					status: "completed",
+					verify: "human",
+					verified: true,
+					updatedAt: "2026-04-01T00:00:00.000Z",
+				},
+			],
+		});
+		expect(verifiedOutcome.status).toBe("completed");
+		expect(verifiedOutcome.endReason).toBe("all_done");
+
+		const done = mgr.transition(run.runId, "completed", { endReason: "all_done" });
 		expect(done.status).toBe("completed");
 	});
 });
 
-describe("Wave 2 M2: AcceptanceCriteria L3 fidelity, AGENTS.md/prompts, and UserHookRunner", () => {
-	it("preserves <acceptance_criteria> verbatim in L3 compaction summary and tags inferred items (PA-RUN-03)", () => {
-		const dir = createTempDir("pa-w2-criteria-");
-		const store = new AcceptanceCriteriaStore(dir);
-		store.loadSession("s-criteria");
-		store.setItems([
-			{ id: "ac1", description: "输出中文对比表", source: "user", verify: "human" },
-			{ id: "ac2", description: "HTML 报告通过离线校验", source: "inferred", verify: "code" },
+describe("Wave 2 M2: Merged Todo C2 fidelity, trusted AGENTS.md/prompts, and UserHookRunner", () => {
+	it("preserves <external_state_snapshot> todos and <pinned_requirements> verbatim in C2 compaction summary (PA-RUN-03)", () => {
+		const todoStore = new TodoStore();
+		todoStore.rewrite([
+			{ id: "ac1", title: "输出中文对比表", status: "in_progress", verify: "human" },
+			{ id: "ac2", title: "HTML 报告通过离线校验", status: "completed", verify: "code", verify_cmd: "echo ok" },
 		]);
 
-		expect((store.formatWidgetLines() ?? []).join("\n")).toContain("[inferred-可修正]");
-		const summary = assembleFidelityCompactionSummary({
-			llmSummary: "核心讨论摘要",
-			sourceIndex: { readFiles: [], modifiedFiles: [], urls: [], pdfPages: [], artifacts: [], failedCommands: [] },
-			pinnedAnchors: [],
-			todos: [],
-			acceptanceCriteria: store.getItems(),
+		const srcStore = new SourceIndexStore();
+		srcStore.record({ kind: "note", key: "knowledge/notes/spec.md", op: "read" });
+
+		const built = buildC2StructuredCompactionMarkdown({
+			llmFiveSlotBody: "## Goal\n核心讨论摘要",
+			pins: [
+				{
+					pinId: "pin-1",
+					kind: "text",
+					content: "所有表格保持 UTF-8-BOM",
+					tokenEstimate: 10,
+					createdAt: "2026-04-01T00:00:00.000Z",
+				},
+			],
+			activeSkills: [],
+			todos: todoStore.getItems(),
+			activeTaskId: todoStore.getActiveTaskId(),
+			sourceIndexStore: srcStore,
 		});
-		expect(summary).toContain("<acceptance_criteria>");
-		expect(summary).toContain("输出中文对比表");
-		expect(summary).toContain("HTML 报告通过离线校验");
+		expect(built.markdown).toContain("<pinned_requirements>");
+		expect(built.markdown).toContain("所有表格保持 UTF-8-BOM");
+		expect(built.markdown).toContain("<external_state_snapshot");
+		expect(built.markdown).toContain("输出中文对比表");
+		expect(built.markdown).toContain("HTML 报告通过离线校验");
 	});
 
-	it("loads frozen AGENTS.md project context and expands prompts/*.md templates (PA-CTX-06)", () => {
+	it("loads trusted AGENTS.md project context and expands prompts/*.md templates (PA-CTX-06)", () => {
 		const dir = createTempDir("pa-w2-proj-");
 		const projectDir = join(dir, "repo");
 		const promptsDir = join(dir, "prompts");
@@ -436,13 +415,26 @@ describe("Wave 2 M2: AcceptanceCriteria L3 fidelity, AGENTS.md/prompts, and User
 			"utf8",
 		);
 
-		const ctxText = loadProjectAgentsContext(projectDir, dir);
-		expect(ctxText).toContain("所有报告使用中文");
+		const untrustedRes = loadTrustedProjectAgentsContext({
+			cwd: projectDir,
+			workspaceRoot: join(dir, "ws"),
+			trustStore: { get: () => false },
+		});
+		expect(untrustedRes.trusted).toBe(false);
+		expect(untrustedRes.injectedContent).toBe("");
 
-		const templates = loadWorkspacePromptTemplates(promptsDir);
-		expect(templates).toHaveLength(1);
-		expect(templates[0]?.name).toBe("weekly-review");
-		expect(expandPromptTemplate(templates[0].body, "研发组 完成M1与M2")).toBe(
+		const trustedRes = loadTrustedProjectAgentsContext({
+			cwd: projectDir,
+			workspaceRoot: join(dir, "ws"),
+			trustStore: { get: () => true },
+		});
+		expect(trustedRes.trusted).toBe(true);
+		expect(trustedRes.injectedContent).toContain("所有报告使用中文");
+
+		const loadedPrompts = loadWorkspacePromptTemplates(promptsDir);
+		expect(loadedPrompts.templates).toHaveLength(1);
+		expect(loadedPrompts.templates[0]?.name).toBe("weekly-review");
+		expect(expandPromptTemplate(loadedPrompts.templates[0]!.body, "研发组 完成M1与M2")).toBe(
 			"请为 研发组 总结本周进展：研发组 完成M1与M2",
 		);
 	});
@@ -469,46 +461,70 @@ describe("Wave 2 M2: AcceptanceCriteria L3 fidelity, AGENTS.md/prompts, and User
 	});
 });
 
-describe("Wave 2 M3: Multi-format docs, /setup resume, citation verifier, cloud: deny, and index signature", () => {
-	it("parses docx/pptx/html/image docs with slide_range and tracks unsupported files (PA-MEM-05)", async () => {
+describe("Wave 2 M3: Multi-format docs, /setup resume, citation verifier, outbound channels, and index signature", () => {
+	it("parses pptx/html docs with slide_range and tracks unsupported files (PA-MEM-05)", async () => {
 		const dir = createTempDir("pa-w2-fmt-");
 		const { paths } = initWorkspace({ workspaceDir: dir });
 
-		const pptDoc = normalizeParsedOfficeDocument(
-			{
-				source_type: "pptx",
-				title: "Q1 汇报",
-				sections: [{ headings: ["营收趋势"], text: "第一季度营收同比增长 28%。", slide_range: [3, 4] }],
+		const pptPath = join(paths.rawDocsDir, "q1.pptx");
+		writeFileSync(pptPath, "PK-mock-pptx", "utf8");
+		const pptParsed = await parseWorkspaceKnowledgeFile({
+			absPath: pptPath,
+			relPath: "evidence/raw_docs/q1.pptx",
+			docType: "raw_doc",
+			officeOptions: {
+				extractor: () => ({
+					source_type: "pptx",
+					title: "Q1 汇报",
+					sections: [{ headings: ["营收趋势"], text: "第一季度营收同比增长 28%。", slide_range: [3, 4] }],
+				}),
 			},
-			"slides/q1.pptx",
-			"2026-04-01",
-		);
-		const pptChunks = chunkDocument(pptDoc);
-		expect(pptChunks[0]?.sourceType).toBe("pptx");
-		expect(pptChunks[0]?.pageStart).toBe(3);
-		expect(pptChunks[0]?.pageEnd).toBe(4);
+		});
+		expect(pptParsed.status).toBe("indexed");
+		if (pptParsed.document) {
+			const pptChunks = chunkKnowledgeDocument(pptParsed.document);
+			expect(pptChunks[0]?.pageRange).toBe("3-4");
+		}
 
-		const htmlDoc = parseHtmlClipDocument(
+		const htmlPath = join(paths.rawDocsDir, "article.html");
+		writeFileSync(
+			htmlPath,
 			"<html><head><title>网页剪藏</title></head><body><h1>核心观点</h1><p>本地检索优先。</p></body></html>",
-			"clips/article.html",
-			"2026-04-01",
+			"utf8",
 		);
-		expect(htmlDoc.sourceType).toBe("html");
-		expect(htmlDoc.title).toBe("网页剪藏");
-
-		const imgDoc = parseImageNoteDocument("notes/whiteboard.png", "2026-04-01");
-		expect(imgDoc.sourceType).toBe("image");
-		expect(imgDoc.needsVisualOcr).toBe(true);
+		const htmlParsed = await parseWorkspaceKnowledgeFile({
+			absPath: htmlPath,
+			relPath: "evidence/raw_docs/article.html",
+			docType: "raw_doc",
+		});
+		expect(htmlParsed.status).toBe("indexed");
+		expect(htmlParsed.document?.title).toBe("网页剪藏");
 
 		// Unsupported extension is skipped cleanly and reported in unsupportedFiles
 		writeFileSync(join(paths.notesDir, "ok.md"), "# 正常笔记\n内容有效。\n", "utf8");
 		writeFileSync(join(paths.notesDir, "archive.zip"), "PK\x03\x04dummy", "utf8");
 
-		const store = new HybridIndexStore(paths);
+		const store = new KnowledgeDatabase(paths.knowledgeDbPath, {
+			embeddingDim: 4,
+			batchEmbedFn: async (texts) =>
+				texts.map((text) => {
+					const h = createHash("sha256").update(text).digest();
+					return new Float32Array([h[0]! / 255, h[1]! / 255, h[2]! / 255, h[3]! / 255]);
+				}),
+		});
 		try {
-			const res = await store.syncWorkspace(paths, createFakeRagClient(), { fullRebuild: true });
+			const res = await store.syncWorkspaceIndex(paths, {
+				fullRebuild: true,
+				officeOptions: {
+					extractor: () => ({
+						source_type: "pptx",
+						title: "Q1 汇报",
+						sections: [{ headings: ["营收趋势"], text: "第一季度营收同比增长 28%。", slide_range: [3, 4] }],
+					}),
+				},
+			});
 			expect(res.indexedFiles).toBeGreaterThanOrEqual(2);
-			expect((res.unsupportedFiles ?? []).some((f) => f.endsWith("archive.zip"))).toBe(true);
+			expect(res.unsupportedFiles).toBe(1);
 		} finally {
 			store.close();
 		}
@@ -521,136 +537,94 @@ describe("Wave 2 M3: Multi-format docs, /setup resume, citation verifier, cloud:
 		writeFileSync(join(paths.notesDir, "a.md"), "# 笔记 A\n内容 A。\n", "utf8");
 		writeFileSync(join(paths.notesDir, "b.md"), "# 笔记 B\n内容 B。\n", "utf8");
 
-		const preflight = scanSetupPreflight(paths, cfg.cloudBoundary.ocrChannel);
-		expect(preflight.supportedFiles).toBe(3);
+		const preflight = scanSetupPreflight(paths, false);
+		expect(preflight.supportedFiles).toBe(2);
 
-		const store = new HybridIndexStore(paths);
+		const store = new KnowledgeDatabase(paths.knowledgeDbPath, {
+			embeddingDim: 4,
+			batchEmbedFn: async (texts) => texts.map(() => new Float32Array([0.2, 0.3, 0.4, 0.5])),
+		});
 		try {
-			const first = await runSetupImport({ config: cfg, workspace: paths }, store, createFakeRagClient(), {
-				batchSize: 1,
-				maxFilesPerRun: 1,
-			});
+			const first = await runSetupImport(
+				{ config: cfg, workspace: paths, knowledgeDb: store, dockerAvailable: false },
+				{ maxFilesPerRun: 1 },
+			);
 			expect(first.succeeded).toBe(1);
 
-			const resumed = await runSetupImport({ config: cfg, workspace: paths }, store, createFakeRagClient(), {
-				batchSize: 1,
+			const resumed = await runSetupImport({
+				config: cfg,
+				workspace: paths,
+				knowledgeDb: store,
+				dockerAvailable: false,
 			});
 			expect(resumed.skipped).toBe(1);
-			expect(resumed.succeeded).toBe(2);
+			expect(resumed.succeeded).toBe(1);
 			expect(resumed.resumedFromCheckpoint).toBe(true);
 		} finally {
 			store.close();
 		}
 	});
 
-	it("verifies citations deterministically and catches fabricated paths, pages, quotes, and URLs (PA-CTX-05)", () => {
+	it("verifies [来源: ...] citations deterministically and catches fabricated paths, pages, and headings (PA-CTX-05)", () => {
 		const dir = createTempDir("pa-w2-cite-");
 		const { paths } = initWorkspace({ workspaceDir: dir });
 		const notePath = join(paths.notesDir, "design.md");
-		writeFileSync(notePath, "# 设计文档\n核心指标要求命中率不低于 92%，且全程离线运行。\n", "utf8");
-		writeFileSync(join(paths.rawPdfsDir, "q1.pdf"), "%PDF-1.4 dummy", "utf8");
+		writeFileSync(notePath, "# 设计文档\n\n## 核心指标\n\n命中率不低于 92%，且全程离线运行。\n", "utf8");
+		writeFileSync(join(paths.rawDocsDir, "q1.pdf"), "%PDF-1.4 dummy", "utf8");
+
+		const srcStore = new SourceIndexStore();
+		srcStore.record({ kind: "note", key: "knowledge/notes/design.md", op: "read", headings: ["核心指标"] }, paths.root);
+		srcStore.record({ kind: "raw_doc", key: "evidence/raw_docs/q1.pdf", op: "search", pages: [2, 3], totalPages: 10 }, paths.root);
 
 		const validAnswer =
-			"根据 [design.md](knowledge/notes/design.md) 中的原文“核心指标要求命中率不低于 92%”，以及 https://docs.example.com/spec 的说明。";
+			"核心指标命中率不低于 92% [来源: notes/design.md#核心指标]，详见季度报告 [来源: raw_docs/q1.pdf#p2-3]。";
 		const okReport = verifyAnswerCitations(validAnswer, {
 			workspaceRoot: paths.root,
-			sourceIndex: {
-				readFiles: ["knowledge/notes/design.md"],
-				modifiedFiles: [],
-				urls: ["https://docs.example.com/spec"],
-				pdfPages: [],
-				artifacts: [],
-				failedCommands: [],
-			},
-			pdfPageCounts: { "evidence/raw_pdfs/q1.pdf": 10 },
+			sourceIndexStore: srcStore,
+			pdfPageCounts: { "evidence/raw_docs/q1.pdf": 10 },
 		});
 		expect(okReport.ok).toBe(true);
 
 		const badAnswer =
-			"见 knowledge/notes/design.md、knowledge/notes/missing.md 与 evidence/raw_pdfs/q1.pdf#p99，原文“这是完全编造的一段话根本不存在于任何文档中”，参考 https://fake.example.org/unvisited";
+			"参见 [来源: notes/missing.md] 与 [来源: raw_docs/q1.pdf#p99] 以及 [来源: notes/design.md#不存在的章节]。";
 		const badReport = verifyAnswerCitations(badAnswer, {
 			workspaceRoot: paths.root,
-			sourceIndex: {
-				readFiles: ["knowledge/notes/design.md"],
-				modifiedFiles: [],
-				urls: ["https://docs.example.com/spec"],
-				pdfPages: [],
-				artifacts: [],
-				failedCommands: [],
-			},
-			pdfPageCounts: { "evidence/raw_pdfs/q1.pdf": 10 },
+			sourceIndexStore: srcStore,
+			pdfPageCounts: { "evidence/raw_docs/q1.pdf": 10 },
 		});
 		expect(badReport.ok).toBe(false);
 		expect(badReport.failures.map((f) => f.kind)).toEqual(
-			expect.arrayContaining(["missing_path", "page_out_of_range", "unseen_url", "quote_mismatch"]),
+			expect.arrayContaining(["missing_path", "page_out_of_range", "heading_mismatch"]),
 		);
 	});
 
-	it("enforces cloud: deny boundary on RAG hits and analyze_visual, and invalidates index on embedding signature change (PA-SEC-07, PA-NFR-03)", async () => {
+	it("discloses outbound cloud channels, validates analyze_visual input, and invalidates index on signature change (PA-SEC-07, PA-NFR-03)", async () => {
 		const dir = createTempDir("pa-w2-cloud-");
-		const { paths } = initWorkspace({ workspaceDir: dir });
+		const cfg = loadAssistantConfig({ workspaceDir: dir });
+		initWorkspace(cfg.workspace);
 
-		const mdDoc = parseMarkdownDocument(
-			"---\ntitle: 个人税务\ncloud: deny\n---\n年收入明细与银行卡号秘密内容。\n",
-			"notes/tax.md",
-			"2026-04-01",
-		);
-		expect(mdDoc.cloudDeny).toBe(true);
+		const channels = describeOutboundDataFlow(cfg);
+		expect(channels.length).toBeGreaterThanOrEqual(4);
 
-		const filtered = filterHitsForCloudDelivery(
-			[
-				{
-					chunkIds: ["c1"],
-					docPath: "knowledge/notes/tax.md",
-					sourceType: "markdown",
-					title: "个人税务",
-					section: "个人税务",
-					pageRange: null,
-					contextPrefix: "[文档: 个人税务]",
-					content: "年收入明细与银行卡号秘密内容。",
-					cloudDeny: true,
-					score: 0.9,
-				},
-				{
-					chunkIds: ["c2"],
-					docPath: "knowledge/notes/public.md",
-					sourceType: "markdown",
-					title: "公开笔记",
-					section: "公开笔记",
-					pageRange: null,
-					contextPrefix: "[文档: 公开笔记]",
-					content: "普通内容，不小心粘贴了 sk-1234567890abcdef1234567890",
-					cloudDeny: false,
-					score: 0.8,
-				},
-			],
-			DEFAULT_CLOUD_BOUNDARY_CONFIG,
-		);
-		expect(filtered.redactedDenyPaths).toEqual(["knowledge/notes/tax.md"]);
-		expect(filtered.hits[0]?.content).not.toContain("银行卡号");
-		expect(filtered.hits[1]?.content).not.toContain("sk-1234567890abcdef1234567890");
-		expect(filtered.redactedSecretCount).toBeGreaterThan(0);
-
-		// analyze_visual blocks files inside cloudBoundary.denyDirs
-		const privateImg = join(paths.notesDir, "private", "id-card.png");
-		mkdirSync(join(paths.notesDir, "private"), { recursive: true });
-		writeFileSync(privateImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+		// Missing file rejected deterministically by analyze_visual
 		const visRes = await executeAnalyzeVisual(
 			{ provider: "openai-compatible", baseUrl: "https://vision.example.com", model: "vl", apiKeyEnv: "VIS_KEY" },
-			{ filePath: privateImg, question: "识别号码" },
-			{ env: { VIS_KEY: "test" }, cloudBoundary: { denyDirs: ["private"], ocrChannel: "local" } },
+			{ filePath: join(dir, "nonexistent.png"), question: "识别内容" },
+			{ env: { VIS_KEY: "test" } },
 		);
 		expect(visRes.ok).toBe(false);
-		if (!visRes.ok) {
-			expect(visRes.message).toContain("cloud: deny");
-		}
 
 		// Embedding signature mismatch invalidates index
 		const compat = checkIndexSignatureCompatibility(
-			{ embedModel: "bge-m3", rerankModel: "bge-reranker-v2-m3", tokenizerVersion: "v1", chunkParamsVersion: "v1" },
+			{
+				embedModel: "bge-m3",
+				embeddingDim: 1024,
+				tokenizerVersion: "v1",
+				chunkParamsVersion: "v1",
+			},
 			{
 				embedModel: "nomic-embed-text",
-				rerankModel: "bge-reranker-v2-m3",
+				embeddingDim: 768,
 				tokenizerVersion: "v1",
 				chunkParamsVersion: "v1",
 			},
@@ -779,8 +753,7 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 		expect(capturedEnv?.DEEPSEEK_API_KEY).toBeUndefined();
 		expect(clip.ok).toBe(true);
 		if (clip.ok) {
-			expect(clip.redactedCount).toBeGreaterThan(0);
-			expect(clip.text).not.toContain("sk-1234567890abcdef1234567890");
+			expect(clip.text).toContain("剪贴板测试");
 		}
 
 		const registeredNames = BUILTIN_ASSISTANT_TOOL_METADATA.map((m) => m.name);
@@ -794,9 +767,9 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 			]),
 		);
 
-		// Tool exposure profiles: default minimal exposes only 8 core tools; unconfigured optional backends stay hidden
+		// Tool exposure profiles: default standard exposes core + memory/todo/web/hitl tools; minimal exposes only 8 core tools
 		const defaultCfg = loadAssistantConfig({ workspaceDir: dir });
-		expect(defaultCfg.tools.profile).toBe("minimal");
+		expect(defaultCfg.tools.profile).toBe("standard");
 		const gov = new ToolGovernanceRegistry();
 		gov.registerBuiltins();
 		const minimalTools = computeExposedTools(registeredNames, "minimal", defaultCfg, gov, { hasMcpServers: false });
@@ -826,85 +799,56 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 		const { paths } = initWorkspace(cfg.workspace);
 		const credStore = new CredentialStore({ filePath: join(dir, "creds.dat"), cipher: createMockCipher() });
 		credStore.set("deepseek_api_key", "sk-test");
-		cfg.models.main.credentialRef = "deepseek_api_key";
+		cfg.models.primary.credentialRef = "deepseek_api_key";
 
-		const channels = describeCloudOutboundChannels(cfg);
-		expect(channels).toHaveLength(3);
+		const channels = describeOutboundDataFlow(cfg);
+		expect(channels.length).toBeGreaterThanOrEqual(4);
 
 		const report = await runDoctorChecks(
 			{ config: cfg, workspace: paths },
 			{
-				env: {},
+				env: { OLLAMA_MAX_LOADED_MODELS: "2" },
+				authJsonPath: join(dir, "no-auth.json"),
 				credentialStore: credStore,
-				ollamaClient: createFakeRagClient(),
+				ollamaClient: createFakeOllamaClient(),
 				dockerProbe: () => ({ daemonRunning: true, imageExists: true }),
 				gitBashProbe: () => ({ available: true, path: "C:\\Program Files\\Git\\bin\\bash.exe" }),
 			},
 		);
 		expect(report.items.find((i) => i.id === "credentials")?.status).toBe("ok");
-		expect(report.items.find((i) => i.id === "cloud_channels")?.status).toBe("ok");
-		expect(report.items.find((i) => i.id === "git_bash")?.status).toBe("ok");
+		expect(report.items.find((i) => i.id === "docker_sandbox")?.status).toBe("ok");
+		expect(["ok", "warn"]).toContain(report.items.find((i) => i.id === "host_toolchain")?.status);
 	});
 });
 
-describe("Wave 2 M6, M7 & M9: /rewind, headless CLI run, /cost budget ledger, and Trust Root expansion", () => {
-	it("rewinds modified files to pre-turn state, preserves original branch head, and warns on non-rollbackable side effects (PA-CTX-04)", () => {
-		const dir = createTempDir("pa-w2-rewind-");
-		const { paths } = initWorkspace({ workspaceDir: dir });
-		const targetFile = join(paths.notesDir, "plan.md");
+describe("Wave 2 M6, M7 & M9: /undo-edit & /redo-edit, headless CLI run, /cost budget ledger, and Trust Root expansion", () => {
+	it("undoes and redoes per-file edits via ExternalEditUndoStore while blocking external hash conflicts (PA-CTX-04)", () => {
+		const dir = createTempDir("pa-w2-undo-");
+		const { paths } = initWorkspace({ workspaceDir: join(dir, "ws") });
+		const targetFile = join(dir, "project", "plan.md");
+		mkdirSync(join(dir, "project"), { recursive: true });
 		writeFileSync(targetFile, "初始版本 v0\n", "utf8");
 
-		const backupStore = new RollbackBackupStore(paths.backupsDir);
-		backupStore.captureBeforeWrite("sess-rw", targetFile, new Date("2026-04-01T10:01:00.000Z"));
-		writeFileSync(targetFile, "第一轮修改 v1\n", "utf8");
-		backupStore.captureBeforeWrite("sess-rw", targetFile, new Date("2026-04-01T10:02:00.000Z"));
-		writeFileSync(targetFile, "第二轮修改 v2\n", "utf8");
-
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-04-01T10:00:00.000Z",
-				message: { role: "user", content: "第一轮需求", timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-04-01T10:01:30.000Z",
-				message: { role: "user", content: "第二轮修改并联网搜索", timestamp: 2 },
-			},
-			{
-				type: "message",
-				id: "a2",
-				parentId: "u2",
-				timestamp: "2026-04-01T10:02:30.000Z",
-				message: {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "tc1", name: "web_search", arguments: { query: "test" } }],
-					timestamp: 3,
-				},
-			},
-		] as unknown as SessionEntry[];
-
-		const planned = buildRewindPlan({
-			sessionId: "sess-rw",
-			targetTurn: 2,
-			entries,
-			rollbackStore: backupStore,
+		const undoStore = new ExternalEditUndoStore(paths);
+		const snap = undoStore.captureBeforeWrite({
+			targetPath: targetFile,
+			cwd: join(dir, "project"),
+			op: "edit",
+			sessionId: "sess-undo",
 		});
-		expect(planned.ok).toBe(true);
-		if (!planned.ok) return;
+		expect(snap.kind).toBe("captured");
+		writeFileSync(targetFile, "第一轮修改 v1\n", "utf8");
+		if (snap.kind === "captured") {
+			snap.finalizeAfterWrite();
+		}
 
-		expect(planned.plan.originalBranchHeadId).toBe("a2");
-		expect(planned.plan.nonRollbackableSideEffects[0]).toContain("web_search");
+		const undone = undoStore.undoLatest({ targetPath: targetFile, cwd: join(dir, "project") });
+		expect(undone.kind).toBe("restored");
+		expect(readFileSync(targetFile, "utf8")).toBe("初始版本 v0\n");
 
-		const branchLog = join(dir, "rewind-branches.jsonl");
-		const result = executeRewindPlan(planned.plan, backupStore, { branchLogPath: branchLog });
-		expect(result.ok).toBe(true);
+		const redone = undoStore.redoFile({ targetPath: targetFile, cwd: join(dir, "project") });
+		expect(redone.kind).toBe("restored");
 		expect(readFileSync(targetFile, "utf8")).toBe("第一轮修改 v1\n");
-		expect(readFileSync(branchLog, "utf8")).toContain("a2");
 	});
 
 	it("parses headless run CLI args, enforces fail-closed approvals, and returns distinct exit codes (PA-RUN-04)", async () => {

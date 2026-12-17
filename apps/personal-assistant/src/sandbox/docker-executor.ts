@@ -354,7 +354,7 @@ export function attachDockerSandboxTool(
 		runner: options.runner,
 	});
 
-	if (!runtime.config.features.dockerSandbox) {
+	if (!runtime.config.flags.dockerSandbox) {
 		return executor;
 	}
 

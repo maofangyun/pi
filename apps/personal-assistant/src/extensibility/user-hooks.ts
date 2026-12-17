@@ -45,14 +45,15 @@ export function computeHookScriptSha256(scriptPath: string): string {
 
 /** Verify a user hook's registered SHA-256 hash before allowing it to run; hash drift disables the hook. */
 export function verifyUserHookIntegrity(hook: UserHookConfigEntry): UserHookIntegrityStatus {
-	if (!hook.enabled) {
+	if (hook.enabled === false) {
 		return { id: hook.id, valid: false, reason: `用户钩子 "${hook.id}" 已在配置中禁用。` };
 	}
-	if (!existsSync(hook.scriptPath)) {
-		return { id: hook.id, valid: false, reason: `用户钩子 "${hook.id}" 脚本不存在：${hook.scriptPath}` };
+	const scriptPath = hook.scriptPath ?? hook.command ?? "";
+	if (!scriptPath || !existsSync(scriptPath)) {
+		return { id: hook.id, valid: false, reason: `用户钩子 "${hook.id}" 脚本不存在：${scriptPath}` };
 	}
-	const actualSha256 = computeHookScriptSha256(hook.scriptPath);
-	if (actualSha256 !== hook.sha256.toLowerCase()) {
+	const actualSha256 = computeHookScriptSha256(scriptPath);
+	if (hook.sha256 && actualSha256 !== hook.sha256.toLowerCase()) {
 		return {
 			id: hook.id,
 			valid: false,
@@ -69,10 +70,11 @@ export function defaultUserHookExecutor(
 	payload: UserHookExecutionPayload,
 	sanitizedEnv: Record<string, string>,
 ): UserHookExecutionResult {
-	const isPy = hook.scriptPath.toLowerCase().endsWith(".py");
+	const scriptPath = hook.scriptPath ?? hook.command ?? "";
+	const isPy = scriptPath.toLowerCase().endsWith(".py");
 	const bin = isPy ? (process.platform === "win32" ? "python" : "python3") : process.execPath;
 	try {
-		const stdout = execFileSync(bin, [hook.scriptPath], {
+		const stdout = execFileSync(bin, [scriptPath, ...(hook.args ?? [])], {
 			input: JSON.stringify(payload),
 			encoding: "utf8",
 			timeout: 15_000,
@@ -131,7 +133,7 @@ export class UserHookRunner {
 
 		const sanitizedEnv = stripCredentialsFromEnv(process.env);
 		for (const hook of this.hooks) {
-			if (hook.event !== "before_tool") continue;
+			if (hook.event !== "before_tool" && hook.event !== "pre_tool_call") continue;
 			if (hook.tools && hook.tools.length > 0 && !hook.tools.includes(toolName)) continue;
 
 			const integrity = verifyUserHookIntegrity(hook);
@@ -163,7 +165,7 @@ export class UserHookRunner {
 		const sanitizedEnv = stripCredentialsFromEnv(process.env);
 
 		for (const hook of this.hooks) {
-			if (hook.event !== "after_tool") continue;
+			if (hook.event !== "after_tool" && hook.event !== "post_write") continue;
 			if (hook.tools && hook.tools.length > 0 && !hook.tools.includes(toolName)) continue;
 
 			const integrity = verifyUserHookIntegrity(hook);

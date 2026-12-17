@@ -285,7 +285,7 @@ export function attachWebTools(pi: ExtensionAPI, runtime: AssistantRuntime, opti
 		parameters: WebSearchParams,
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const res = await executeWebSearch(
-				runtime.config.search,
+				runtime.config.models.search,
 				params.query,
 				params.max_results ?? 5,
 				resolvedOptions,

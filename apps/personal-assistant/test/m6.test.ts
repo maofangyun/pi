@@ -434,7 +434,7 @@ describe("M6 Cross-process TaskRun checkpointing and /runs, /resume recovery (PA
 	it("recovers suspended tasks across process restarts and marks lost ephemeral containers as partially_completed", async () => {
 		const runtime = createTestRuntime();
 		const harness1 = createHarness();
-		const todoStore1 = new TodoStore(runtime.workspace.artifactsDir, "sess-rec");
+		const todoStore1 = new TodoStore();
 		todoStore1.rewrite([
 			{ id: "t1", title: "读取原始表格", status: "completed" },
 			{ id: "t2", title: "写入清洗结果", status: "pending" },
@@ -453,7 +453,6 @@ describe("M6 Cross-process TaskRun checkpointing and /runs, /resume recovery (PA
 
 		// 1. Recoverable run suspended in waiting_for_approval.
 		const run1 = runMgr1.createRun("sess-rec", "审批后导出报表");
-		runMgr1.transition(run1.runId, "running");
 		ledger.recordCompleted({
 			key: ledger.computeKey(run1.runId, "write", { path: "step1.csv" }, "step-1"),
 			runId: run1.runId,
@@ -465,11 +464,10 @@ describe("M6 Cross-process TaskRun checkpointing and /runs, /resume recovery (PA
 		// 2. Unrecoverable run with an active ephemeral container when process 11111 exits.
 		activeContainers = ["pa-bg-job-dead"];
 		const run2 = runMgr1.createRun("sess-rec", "运行临时容器脚本");
-		runMgr1.transition(run2.runId, "running");
 
 		// Simulate fresh restarted process (PID 22222).
 		const harness2 = createHarness();
-		const todoStore2 = new TodoStore(runtime.workspace.artifactsDir, "sess-rec-new");
+		const todoStore2 = new TodoStore();
 		const runMgr2 = new TaskRunManager();
 		attachTaskRecoveryModule(harness2.pi, runtime, {
 			taskRunManager: runMgr2,

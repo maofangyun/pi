@@ -9,7 +9,6 @@ import type { CostBudgetLedger } from "../commands/cost.ts";
 import { DEFAULT_BUDGET_CONFIG, type ModelSamplingConfig } from "../config.ts";
 import type { TodoItem } from "../context/todo.ts";
 import type { AssistantRuntime } from "../extension.ts";
-import { redactSecretsInValue } from "../memory/secret-guard.ts";
 import { appendJsonlAtomic } from "../runtime/file-lock.ts";
 import type { ModelRouter } from "../runtime/model-router.ts";
 import { CURRENT_SCHEMA_VERSIONS } from "../runtime/schema-version.ts";
@@ -22,7 +21,7 @@ export interface TraceToolCallStat {
 }
 
 export interface TraceRagQueryStat {
-	tool: "search_knowledge" | "search_memory";
+	tool: "search_knowledge" | "search_memory" | "memory_search";
 	query: string;
 	hitCount: number;
 	mode?: string;
@@ -125,7 +124,7 @@ export class TraceStore {
 		this.tracesDir = tracesDir;
 	}
 
-	/** Append a completed turn trace record to its monthly JSONL file after redacting plaintext secrets (SEC-008, PA-NFR-02). */
+	/** Append a completed turn trace record to its monthly JSONL file (PA-NFR-02). */
 	append(record: Omit<TraceTurnRecord, "id"> & { id?: string }): TraceTurnRecord {
 		mkdirSync(this.tracesDir, { recursive: true });
 		this.seq += 1;
@@ -134,10 +133,9 @@ export class TraceStore {
 			...record,
 			id: record.id ?? `tr-${Date.now()}-${this.seq}`,
 		};
-		const sanitized = redactSecretsInValue(full).value;
-		const month = sanitized.timestamp.slice(0, 7) || new Date().toISOString().slice(0, 7);
-		appendJsonlAtomic(join(this.tracesDir, `${month}.jsonl`), sanitized);
-		return sanitized;
+		const month = full.timestamp.slice(0, 7) || new Date().toISOString().slice(0, 7);
+		appendJsonlAtomic(join(this.tracesDir, `${month}.jsonl`), full);
+		return full;
 	}
 
 	/** Load all recorded trace turns chronologically across all monthly files. */
@@ -277,16 +275,16 @@ export function attachTraceModule(
 	const store = new TraceStore(runtime.workspace.tracesDir);
 	const budget: TraceBudgetConfig = {
 		maxTurnsPerTask:
-			options.budget?.maxTurnsPerTask ?? runtime.config.budget.maxTurnsPerTask ?? DEFAULT_BUDGET.maxTurnsPerTask,
+			options.budget?.maxTurnsPerTask ?? runtime.config.budgets.maxTurnsPerTask ?? DEFAULT_BUDGET.maxTurnsPerTask,
 		maxDurationMs:
-			options.budget?.maxDurationMs ?? runtime.config.budget.maxDurationMs ?? DEFAULT_BUDGET.maxDurationMs,
+			options.budget?.maxDurationMs ?? runtime.config.budgets.maxDurationMs ?? DEFAULT_BUDGET.maxDurationMs,
 		maxToolCallsPerTask:
 			options.budget?.maxToolCallsPerTask ??
-			runtime.config.budget.maxToolCallsPerTask ??
+			runtime.config.budgets.maxToolCallsPerTask ??
 			DEFAULT_BUDGET.maxToolCallsPerTask,
 		costWarnThresholdUsd:
 			options.budget?.costWarnThresholdUsd ??
-			runtime.config.budget.costWarnThresholdUsd ??
+			runtime.config.budgets.costWarnThresholdUsd ??
 			DEFAULT_BUDGET.costWarnThresholdUsd,
 	};
 
@@ -322,7 +320,7 @@ export function attachTraceModule(
 
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (!options.costLedger) return undefined;
-		const status = options.costLedger.checkBudget(runtime.config.budget);
+		const status = options.costLedger.checkBudget(runtime.config.budgets);
 		if (!status.allowed) {
 			const msg = `长期预算护栏拦截 (PA-EVAL-02)：${status.blockedReason ?? "日/月费用已达上限"}。已拒绝启动新任务。`;
 			const activeRun = options.taskRunManager?.getActiveRun();
@@ -366,7 +364,7 @@ export function attachTraceModule(
 			turnActivatedArtifacts.push(artifact);
 		}
 
-		if (event.toolName === "search_knowledge" || event.toolName === "search_memory") {
+		if (event.toolName === "search_knowledge" || event.toolName === "search_memory" || event.toolName === "memory_search") {
 			const query = typeof event.input.query === "string" ? event.input.query : "";
 			const details =
 				typeof event.details === "object" && event.details !== null
@@ -489,7 +487,7 @@ export function attachTraceModule(
 			exceededReasons.push(`执行时长达上限 (${elapsedTaskMs}ms/${budget.maxDurationMs}ms)`);
 		}
 		if (options.costLedger) {
-			const longTerm = options.costLedger.checkBudget(runtime.config.budget);
+			const longTerm = options.costLedger.checkBudget(runtime.config.budgets);
 			if (!longTerm.allowed && longTerm.blockedReason) {
 				exceededReasons.push(longTerm.blockedReason);
 			}

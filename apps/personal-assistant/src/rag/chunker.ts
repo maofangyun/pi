@@ -1,486 +1,507 @@
-// Structure-aware recursive chunker with atomic block protection (code/tables/math),
-// intra-section 15% overlap, short-fragment merging, and L1/L2 contextual retrieval prefixes.
+// Structure-aware recursive chunker (Section 3.3.2):
+// - `H1 -> H2 -> H3 -> blank-line paragraph -> sentence` with PDF `page_range` binding
+// - Atomic block protection (code / Markdown table / math) up to 1,200 CJK Tokens
+// - > 1,200 Token continuation splitting: tables repeat original header (`[表格续块 i/N]`), code re-wraps fence (`[代码续块 i/N]`)
+// - Target 350-600T, cap 800T, ~15% intra-section overlap, < 80-char fragment merge, deterministic `[文档 | 路径 | ...]` prefix
+// - Procedural memory `knowledge/experience/*.md` ALWAYS stored as 1 whole single chunk focusing FTS on metadata!
 
 import { createHash } from "node:crypto";
 import { estimateTextTokens } from "../context/token-estimator.ts";
-import type { MemoryEvent } from "../memory/event-store.ts";
-import type { ParsedDocument, ParsedSection } from "./parser.ts";
+import type { KnowledgeDocType, ParsedKnowledgeDocument } from "./parser.ts";
+import { segmentTextForFts } from "./sqlite-vec-engine.ts";
 
-export type ChunkSourceType = "markdown" | "pdf" | "docx" | "pptx" | "html" | "epub" | "image" | "memory_event";
-
-export interface DocumentChunk {
+export interface KnowledgeChunkRecord {
 	chunkId: string;
-	docPath: string;
-	sourceType: ChunkSourceType;
+	path: string;
+	docType: KnowledgeDocType;
+	seq: number;
 	title: string;
 	section: string;
-	pageStart: number | null;
-	pageEnd: number | null;
+	pageRange: string | null;
 	tags: string[];
-	entities: string[];
-	updatedAt: string;
-	contextPrefix: string;
-	content: string;
-	indexedText: string;
-	chunkIndex: number;
-	eventId: string | null;
-	supersedes: string | null;
-	cloudDeny?: boolean;
+	docDate: string;
+	sourceDocs: string[];
+	experienceStatus: "active" | "deprecated" | null;
+	structPrefix: string;
+	contentRaw: string;
+	contentSegmented: string;
 }
 
-export interface ChunkingOptions {
-	targetTokens?: number;
-	maxTokens?: number;
-	atomicMaxTokens?: number;
-	overlapRatio?: number;
-	minFragmentChars?: number;
+export interface ChunkingPolicy {
+	targetMinTokens: number;
+	targetMaxTokens: number;
+	regularCapTokens: number;
+	atomicCapTokens: number;
+	overlapRatio: number;
+	minFragmentChars: number;
 }
 
-interface ContentBlock {
-	kind: "atomic" | "prose";
+export const DEFAULT_CHUNKING_POLICY: ChunkingPolicy = {
+	targetMinTokens: 350,
+	targetMaxTokens: 550,
+	regularCapTokens: 800,
+	atomicCapTokens: 1200,
+	overlapRatio: 0.15,
+	minFragmentChars: 80,
+};
+
+interface AtomicOrProseUnit {
+	kind: "prose" | "code" | "table" | "math";
 	text: string;
+	fenceOpen?: string;
 }
 
-export const DEFAULT_TARGET_TOKENS = 500;
-export const DEFAULT_MAX_TOKENS = 800;
-export const DEFAULT_ATOMIC_MAX_TOKENS = 1200;
-export const DEFAULT_OVERLAP_RATIO = 0.15;
-export const DEFAULT_MIN_FRAGMENT_CHARS = 80;
+/** Build zero-LLM deterministic structural prefix `[文档: ... | 路径: ... | 章节: ... | 页码: ... | 标签: ... | 更新: ...]`. */
+export function buildDeterministicStructPrefix(params: {
+	title: string;
+	relPath: string;
+	section: string;
+	pageRange: string | null;
+	tags: readonly string[];
+	docDate: string;
+}): string {
+	const parts = [
+		`文档: ${params.title}`,
+		`路径: ${params.relPath}`,
+		`章节: ${params.section || params.title}`,
+	];
+	if (params.pageRange) {
+		parts.push(`页码: ${params.pageRange}`);
+	}
+	if (params.tags.length > 0) {
+		parts.push(`标签: ${params.tags.join(", ")}`);
+	}
+	if (params.docDate) {
+		parts.push(`更新: ${params.docDate}`);
+	}
+	return `[${parts.join(" | ")}]`;
+}
 
 /**
- * Chunk a parsed Markdown or PDF document using structure-aware recursive splitting:
- * - Never splits fenced code blocks, Markdown tables, or display math blocks mid-block (up to 1200 tokens);
- * - Targets 350-600 tokens (regular cap 800), keeps 15% overlap within same section (zero cross-section overlap);
- * - Merges <80-char short fragments into adjacent sibling chunks;
- * - Prepends mandatory zero-cost L1 deterministic structural prefix to every chunk.
+ * Chunk a `ParsedKnowledgeDocument` into `KnowledgeChunkRecord[]`:
+ * - `experience/*.md` is ALWAYS kept as 1 single whole-document chunk across all phases,
+ *   with `contentSegmented` indexing `title + when_to_use + symptoms + tags` metadata!
  */
-export function chunkDocument(doc: ParsedDocument, options: ChunkingOptions = {}): DocumentChunk[] {
-	const targetTokens = options.targetTokens ?? DEFAULT_TARGET_TOKENS;
-	const maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
-	const atomicMaxTokens = options.atomicMaxTokens ?? DEFAULT_ATOMIC_MAX_TOKENS;
-	const overlapRatio = options.overlapRatio ?? DEFAULT_OVERLAP_RATIO;
-	const minFragmentChars = options.minFragmentChars ?? DEFAULT_MIN_FRAGMENT_CHARS;
+export function chunkKnowledgeDocument(
+	doc: ParsedKnowledgeDocument,
+	policyOverrides: Partial<ChunkingPolicy> = {},
+): KnowledgeChunkRecord[] {
+	const policy: ChunkingPolicy = { ...DEFAULT_CHUNKING_POLICY, ...policyOverrides };
 
-	const chunks: DocumentChunk[] = [];
-	let chunkIndex = 0;
-
-	for (const section of doc.sections) {
-		const rawSectionChunks = splitSectionWithProtection(section, {
-			targetTokens,
-			maxTokens,
-			atomicMaxTokens,
-			overlapRatio,
-			minFragmentChars,
-		});
-
-		const sectionLabel = section.headings.length > 0 ? section.headings.join(" > ") : doc.title;
-		const effectiveRange = section.slideRange ?? section.pageRange;
-		const pageStart = effectiveRange ? effectiveRange[0] : null;
-		const pageEnd = effectiveRange ? effectiveRange[1] : null;
-		const contextPrefix = buildL1ContextPrefix({
+	// Procedural memory `knowledge/experience/*.md`: ALWAYS 1 whole single chunk!
+	if (doc.docType === "experience") {
+		const fullBody = doc.sections.map((s) => s.text).join("\n\n").trim();
+		const meta = doc.experienceMeta;
+		const structPrefix = buildDeterministicStructPrefix({
 			title: doc.title,
 			relPath: doc.relPath,
-			section: sectionLabel,
-			pageRange: effectiveRange,
+			section: doc.title,
+			pageRange: null,
 			tags: doc.tags,
-			updatedAt: doc.updatedAt,
+			docDate: doc.docDate,
 		});
+		// Focus FTS5 shadow segmentation on metadata (`title + when_to_use + symptoms + tags`) as mandated by Section 3.2.3
+		const metadataText = [
+			doc.title,
+			meta?.whenToUse ?? "",
+			...(meta?.symptoms ?? []),
+			...doc.tags,
+		]
+			.filter(Boolean)
+			.join(" ");
 
-		for (const bodyText of rawSectionChunks) {
-			const trimmed = bodyText.trim();
-			if (trimmed.length === 0) continue;
-			const indexedText = `${contextPrefix}\n${trimmed}`;
+		return [
+			{
+				chunkId: makeDeterministicChunkId(doc.relPath, 0),
+				path: doc.relPath,
+				docType: "experience",
+				seq: 0,
+				title: doc.title,
+				section: doc.title,
+				pageRange: null,
+				tags: [...doc.tags],
+				docDate: doc.docDate,
+				sourceDocs: [...doc.sourceDocs],
+				experienceStatus: meta?.status ?? "active",
+				structPrefix,
+				contentRaw: fullBody,
+				contentSegmented: segmentTextForFts(metadataText),
+			},
+		];
+	}
+
+	const chunks: KnowledgeChunkRecord[] = [];
+	let seq = 0;
+
+	for (const sec of doc.sections) {
+		const sectionLabel = sec.headings.join(" > ") || doc.title;
+		const pageRange = formatPageRange(sec.pageStart, sec.pageEnd);
+		const pieces = splitSectionBodyIntoChunkTexts(sec.text, policy);
+
+		for (const pieceText of pieces) {
+			const trimmed = pieceText.trim();
+			if (!trimmed) continue;
+			const structPrefix = buildDeterministicStructPrefix({
+				title: doc.title,
+				relPath: doc.relPath,
+				section: sectionLabel,
+				pageRange,
+				tags: doc.tags,
+				docDate: doc.docDate,
+			});
 			chunks.push({
-				chunkId: makeChunkId(doc.relPath, chunkIndex, trimmed),
-				docPath: doc.relPath,
-				sourceType: doc.sourceType,
+				chunkId: makeDeterministicChunkId(doc.relPath, seq),
+				path: doc.relPath,
+				docType: doc.docType,
+				seq,
 				title: doc.title,
 				section: sectionLabel,
-				pageStart,
-				pageEnd,
+				pageRange,
 				tags: [...doc.tags],
-				entities: [...doc.wikilinks],
-				updatedAt: doc.updatedAt,
-				contextPrefix,
-				content: trimmed,
-				indexedText,
-				chunkIndex,
-				eventId: null,
-				supersedes: null,
-				cloudDeny: doc.cloudDeny,
+				docDate: doc.docDate,
+				sourceDocs: [...doc.sourceDocs],
+				experienceStatus: null,
+				structPrefix,
+				contentRaw: trimmed,
+				contentSegmented: segmentTextForFts(`${doc.title} ${sectionLabel} ${doc.tags.join(" ")} ${trimmed}`),
 			});
-			chunkIndex += 1;
+			seq += 1;
 		}
 	}
 
 	return chunks;
 }
 
-/** Convert a Layer 2 episodic MemoryEvent into a retrievable DocumentChunk. */
-export function chunkMemoryEvent(event: MemoryEvent, relPath: string, chunkIndex = 0): DocumentChunk {
-	const normalizedPath = relPath.replace(/\\/g, "/");
-	const lines = [
-		event.summary,
-		event.decisions.length > 0 ? `决定: ${event.decisions.join("；")}` : "",
-		event.open_items.length > 0 ? `待办: ${event.open_items.join("；")}` : "",
-		event.artifacts.length > 0 ? `产物: ${event.artifacts.join(", ")}` : "",
-		`证据出处: ${event.evidence_ref}`,
-	].filter((line) => line.length > 0);
+function splitSectionBodyIntoChunkTexts(sectionText: string, policy: ChunkingPolicy): string[] {
+	const units = parseAtomicAndProseUnits(sectionText);
+	const expandedPieces: Array<{ text: string; isAtomicContinuation: boolean }> = [];
 
-	const content = lines.join("\n");
-	const contextPrefix = event.context_prefix;
-	const indexedText = `${contextPrefix}\n${content}`;
-
-	return {
-		chunkId: `evt:${event.id}`,
-		docPath: normalizedPath,
-		sourceType: "memory_event",
-		title: event.topic,
-		section: event.session_id,
-		pageStart: null,
-		pageEnd: null,
-		tags: ["memory", "event"],
-		entities: [...event.entities],
-		updatedAt: event.timestamp,
-		contextPrefix,
-		content,
-		indexedText,
-		chunkIndex,
-		eventId: event.id,
-		supersedes: event.supersedes,
-	};
-}
-
-/** Build the mandatory zero-LLM L1 deterministic structural prefix. */
-export function buildL1ContextPrefix(params: {
-	title: string;
-	relPath: string;
-	section: string;
-	pageRange?: [number, number];
-	tags: readonly string[];
-	updatedAt: string;
-}): string {
-	const pageText = params.pageRange
-		? params.pageRange[0] === params.pageRange[1]
-			? `p${params.pageRange[0]}`
-			: `p${params.pageRange[0]}-p${params.pageRange[1]}`
-		: "N/A";
-	const tagsText = params.tags.length > 0 ? params.tags.join(",") : "无";
-	return `[文档: ${params.title} | 路径: ${params.relPath} | 章节: ${params.section} | 页码: ${pageText} | 标签: ${tagsText} | 更新: ${params.updatedAt}]`;
-}
-
-/** Optional L2 semantic context enrichment via local Ollama for untitled or unstructured long excerpts. */
-export async function enrichChunksWithL2Prefix(
-	chunks: readonly DocumentChunk[],
-	generateContext: (chunk: DocumentChunk) => Promise<string | undefined>,
-): Promise<DocumentChunk[]> {
-	const enriched: DocumentChunk[] = [];
-	for (const chunk of chunks) {
-		const semantic = (await generateContext(chunk))?.trim();
-		if (semantic && semantic.length > 0) {
-			const combinedPrefix = `${chunk.contextPrefix}\n[背景: ${semantic}]`;
-			enriched.push({
-				...chunk,
-				contextPrefix: combinedPrefix,
-				indexedText: `${combinedPrefix}\n${chunk.content}`,
-			});
-		} else {
-			enriched.push(chunk);
-		}
-	}
-	return enriched;
-}
-
-function splitSectionWithProtection(section: ParsedSection, opts: Required<ChunkingOptions>): string[] {
-	const blocks = segmentIntoBlocks(section.text);
-	const rawPieces: Array<{ kind: "atomic" | "prose"; text: string }> = [];
-
-	for (const block of blocks) {
-		if (block.kind === "atomic") {
-			// Preserve atomic block intact up to atomicMaxTokens (1200 tokens).
-			if (estimateTextTokens(block.text) <= opts.atomicMaxTokens) {
-				rawPieces.push(block);
+	for (const unit of units) {
+		const unitTokens = estimateTextTokens(unit.text);
+		if (unit.kind === "table") {
+			if (unitTokens <= policy.atomicCapTokens) {
+				expandedPieces.push({ text: unit.text, isAtomicContinuation: true });
 			} else {
-				// Only if an extraordinary block exceeds 1200 tokens, split cleanly on line boundaries.
-				for (const sub of splitByLines(block.text, opts.atomicMaxTokens)) {
-					rawPieces.push({ kind: "atomic", text: sub });
+				for (const part of splitOversizedMarkdownTable(unit.text, policy.atomicCapTokens)) {
+					expandedPieces.push({ text: part, isAtomicContinuation: true });
 				}
 			}
 			continue;
 		}
 
-		// Prose block: split by paragraphs -> sentences.
-		const paragraphs = block.text
+		if (unit.kind === "code" || unit.kind === "math") {
+			if (unitTokens <= policy.atomicCapTokens) {
+				expandedPieces.push({ text: unit.text, isAtomicContinuation: true });
+			} else {
+				for (const part of splitOversizedCodeOrMathBlock(unit, policy.atomicCapTokens)) {
+					expandedPieces.push({ text: part, isAtomicContinuation: true });
+				}
+			}
+			continue;
+		}
+
+		// Prose unit: split by blank-line paragraphs -> sentences if a paragraph exceeds `regularCapTokens`
+		const paragraphs = unit.text
 			.split(/\n{2,}/)
 			.map((p) => p.trim())
-			.filter((p) => p.length > 0);
+			.filter(Boolean);
+
 		for (const para of paragraphs) {
-			if (estimateTextTokens(para) <= opts.maxTokens) {
-				rawPieces.push({ kind: "prose", text: para });
+			if (estimateTextTokens(para) <= policy.regularCapTokens) {
+				expandedPieces.push({ text: para, isAtomicContinuation: false });
 			} else {
-				for (const sentChunk of splitParagraphBySentences(para, opts.targetTokens, opts.maxTokens)) {
-					rawPieces.push({ kind: "prose", text: sentChunk });
+				for (const sentChunk of splitLongProseParagraphBySentences(para, policy.targetMaxTokens, policy.regularCapTokens)) {
+					expandedPieces.push({ text: sentChunk, isAtomicContinuation: false });
 				}
 			}
 		}
 	}
 
-	// Pack pieces into target-sized chunks without breaking atomic blocks.
-	const packed: Array<{ text: string; hasAtomic: boolean }> = [];
-	let currentParts: string[] = [];
-	let currentTokens = 0;
-	let currentHasAtomic = false;
+	// Merge consecutive pieces within the same section up to `targetMaxTokens` / `regularCapTokens`,
+	// applying ~15% tail overlap on prose transitions and absorbing `< 80` char fragments!
+	const finalized: string[] = [];
+	let bufferText = "";
 
-	const flushPacked = () => {
-		if (currentParts.length === 0) return;
-		packed.push({ text: currentParts.join("\n\n"), hasAtomic: currentHasAtomic });
-		currentParts = [];
-		currentTokens = 0;
-		currentHasAtomic = false;
+	const flushBufferWithOverlap = (carryOverlap: boolean) => {
+		const clean = bufferText.trim();
+		if (!clean) {
+			bufferText = "";
+			return;
+		}
+		finalized.push(clean);
+		if (carryOverlap) {
+			const overlapBudget = Math.max(30, Math.floor(estimateTextTokens(clean) * policy.overlapRatio));
+			bufferText = extractProseTailOverlap(clean, overlapBudget);
+		} else {
+			bufferText = "";
+		}
 	};
 
-	for (const piece of rawPieces) {
+	for (const piece of expandedPieces) {
 		const pieceTokens = estimateTextTokens(piece.text);
-		if (piece.kind === "atomic" && pieceTokens > opts.maxTokens) {
-			flushPacked();
-			packed.push({ text: piece.text, hasAtomic: true });
+
+		// Oversized atomic blocks (> regularCapTokens up to 1200T) stand cleanly as their own chunk
+		if (piece.isAtomicContinuation && pieceTokens > policy.targetMaxTokens) {
+			if (bufferText.trim()) {
+				flushBufferWithOverlap(false);
+			}
+			finalized.push(piece.text);
 			continue;
 		}
 
-		const budget = currentHasAtomic || piece.kind === "atomic" ? opts.atomicMaxTokens : opts.targetTokens;
-		if (
-			currentParts.length > 0 &&
-			currentTokens + pieceTokens > budget &&
-			currentTokens + pieceTokens > opts.maxTokens
-		) {
-			flushPacked();
-		} else if (currentParts.length > 0 && currentTokens >= opts.targetTokens) {
-			flushPacked();
+		if (!bufferText.trim()) {
+			bufferText = piece.text;
+			continue;
 		}
 
-		currentParts.push(piece.text);
-		currentTokens += pieceTokens;
-		if (piece.kind === "atomic") currentHasAtomic = true;
-	}
-	flushPacked();
+		const combined = `${bufferText}\n\n${piece.text}`;
+		const combinedTokens = estimateTextTokens(combined);
 
-	// Merge short sibling fragments (<80 chars) into adjacent chunks within the same section.
-	const merged: string[] = [];
-	for (const item of packed) {
-		const trimmed = item.text.trim();
-		if (trimmed.length === 0) continue;
-		if (trimmed.length < opts.minFragmentChars && merged.length > 0) {
-			const candidate = `${merged[merged.length - 1]}\n\n${trimmed}`;
-			if (estimateTextTokens(candidate) <= opts.atomicMaxTokens) {
-				merged[merged.length - 1] = candidate;
-				continue;
+		if (combinedTokens <= policy.targetMaxTokens || (combinedTokens <= policy.regularCapTokens && piece.text.length < policy.minFragmentChars)) {
+			bufferText = combined;
+		} else {
+			flushBufferWithOverlap(!piece.isAtomicContinuation);
+			bufferText = bufferText.trim() ? `${bufferText}\n\n${piece.text}` : piece.text;
+			if (estimateTextTokens(bufferText) > policy.regularCapTokens) {
+				// Overlap + new piece exceeded regularCapTokens: emit new piece without overlap prefix
+				bufferText = piece.text;
 			}
 		}
-		merged.push(trimmed);
-	}
-	if (merged.length > 1 && merged[0].length < opts.minFragmentChars) {
-		const combined = `${merged[0]}\n\n${merged[1]}`;
-		if (estimateTextTokens(combined) <= opts.atomicMaxTokens) {
-			merged[1] = combined;
-			merged.shift();
-		}
 	}
 
-	// Apply 15% overlap between consecutive chunks ONLY within the same section.
-	if (merged.length <= 1 || opts.overlapRatio <= 0) {
-		return merged;
-	}
-
-	const withOverlap: string[] = [merged[0]];
-	for (let i = 1; i < merged.length; i++) {
-		const prev = merged[i - 1];
-		const curr = merged[i];
-		const overlapText = extractTailOverlap(prev, opts.overlapRatio);
-		if (overlapText.length > 0 && !curr.startsWith(overlapText)) {
-			withOverlap.push(`${overlapText}\n${curr}`);
+	if (bufferText.trim()) {
+		// Merge tiny trailing `< 80` char fragment into previous chunk if within `regularCapTokens`
+		if (
+			finalized.length > 0 &&
+			bufferText.trim().length < policy.minFragmentChars &&
+			estimateTextTokens(`${finalized[finalized.length - 1]}\n\n${bufferText.trim()}`) <= policy.regularCapTokens
+		) {
+			finalized[finalized.length - 1] = `${finalized[finalized.length - 1]}\n\n${bufferText.trim()}`;
 		} else {
-			withOverlap.push(curr);
+			finalized.push(bufferText.trim());
 		}
 	}
-	return withOverlap;
+
+	return finalized;
 }
 
-/** Segment section markdown into prose blocks vs atomic blocks (fenced code, tables, $$ math). */
-function segmentIntoBlocks(text: string): ContentBlock[] {
-	const lines = text.split(/\r?\n/);
-	const blocks: ContentBlock[] = [];
-	let proseLines: string[] = [];
+/**
+ * Split an oversized Markdown table (`> 1,200 Tokens`) strictly along complete table rows,
+ * repeating the original 2-line header (`| h1 | h2 |` + `|---|---|`) and labeling `[表格续块 i/N]`!
+ */
+export function splitOversizedMarkdownTable(tableText: string, maxTokens = 1200): string[] {
+	const lines = tableText.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+	if (lines.length <= 2) return [tableText];
+
+	const hasSeparator = /^\|?[\s:-]+\|[\s|:-]*$/.test(lines[1] ?? "");
+	const headerLines = hasSeparator ? lines.slice(0, 2) : [lines[0]!, "| --- |"];
+	const bodyRows = hasSeparator ? lines.slice(2) : lines.slice(1);
+	const headerBlock = headerLines.join("\n");
+	const headerAndLabelBudget = estimateTextTokens(headerBlock) + 25;
+	const rowBudget = Math.max(100, maxTokens - headerAndLabelBudget);
+
+	const rawParts: string[][] = [];
+	let curRows: string[] = [];
+	let curTokens = 0;
+
+	for (const row of bodyRows) {
+		const rt = estimateTextTokens(row) + 1;
+		if (curRows.length > 0 && curTokens + rt > rowBudget) {
+			rawParts.push(curRows);
+			curRows = [];
+			curTokens = 0;
+		}
+		curRows.push(row);
+		curTokens += rt;
+	}
+	if (curRows.length > 0) {
+		rawParts.push(curRows);
+	}
+
+	const total = rawParts.length;
+	return rawParts.map((rows, idx) => `[表格续块 ${idx + 1}/${total}]\n${headerBlock}\n${rows.join("\n")}`);
+}
+
+/**
+ * Split an oversized fenced code block or `$$...$$` math block (`> 1,200 Tokens`) along complete lines,
+ * re-wrapping each continuation chunk with the original fence language (`[代码续块 i/N]`)!
+ */
+export function splitOversizedCodeOrMathBlock(unit: AtomicOrProseUnit, maxTokens = 1200): string[] {
+	const lines = unit.text.split("\n");
+	const isMath = unit.kind === "math";
+	const openFence = isMath ? "$$" : (unit.fenceOpen ?? "```");
+	const closeFence = isMath ? "$$" : "```";
+
+	// Strip outer fences before slicing inner lines
+	let innerLines = lines;
+	if (lines[0]?.trim().startsWith(isMath ? "$$" : "```")) {
+		innerLines = innerLines.slice(1);
+	}
+	if (innerLines.length > 0 && innerLines[innerLines.length - 1]?.trim().startsWith(closeFence)) {
+		innerLines = innerLines.slice(0, -1);
+	}
+
+	const overheadTokens = estimateTextTokens(openFence) + estimateTextTokens(closeFence) + 25;
+	const bodyBudget = Math.max(100, maxTokens - overheadTokens);
+
+	const slices: string[][] = [];
+	let cur: string[] = [];
+	let curTokens = 0;
+
+	for (const line of innerLines) {
+		const lt = estimateTextTokens(line) + 1;
+		if (cur.length > 0 && curTokens + lt > bodyBudget) {
+			slices.push(cur);
+			cur = [];
+			curTokens = 0;
+		}
+		cur.push(line);
+		curTokens += lt;
+	}
+	if (cur.length > 0) {
+		slices.push(cur);
+	}
+
+	const total = slices.length;
+	const labelName = isMath ? "公式续块" : "代码续块";
+	return slices.map((partLines, idx) => `[${labelName} ${idx + 1}/${total}]\n${openFence}\n${partLines.join("\n")}\n${closeFence}`);
+}
+
+function parseAtomicAndProseUnits(text: string): AtomicOrProseUnit[] {
+	const lines = text.split("\n");
+	const units: AtomicOrProseUnit[] = [];
+	let proseBuf: string[] = [];
 	let i = 0;
 
 	const flushProse = () => {
-		const joined = proseLines.join("\n").trim();
-		if (joined.length > 0) {
-			blocks.push({ kind: "prose", text: joined });
+		const joined = proseBuf.join("\n").trim();
+		proseBuf = [];
+		if (joined) {
+			units.push({ kind: "prose", text: joined });
 		}
-		proseLines = [];
 	};
 
 	while (i < lines.length) {
-		const line = lines[i];
+		const line = lines[i] ?? "";
+		const trimmed = line.trim();
 
-		// 1. Fenced code block (``` or ~~~)
-		const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-		if (fenceMatch) {
+		// 1. Fenced code block ```lang ... ```
+		if (trimmed.startsWith("```")) {
 			flushProse();
-			const fenceChar = fenceMatch[1][0];
-			const fenceLen = fenceMatch[1].length;
-			const codeLines = [line];
+			const fenceOpen = trimmed;
+			const blockLines = [line];
 			i += 1;
 			while (i < lines.length) {
-				codeLines.push(lines[i]);
-				const closeRegex = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-				if (closeRegex.test(lines[i])) {
-					i += 1;
-					break;
-				}
+				const cur = lines[i] ?? "";
+				blockLines.push(cur);
 				i += 1;
+				if (cur.trim().startsWith("```")) break;
 			}
-			blocks.push({ kind: "atomic", text: codeLines.join("\n").trim() });
+			units.push({ kind: "code", text: blockLines.join("\n"), fenceOpen });
 			continue;
 		}
 
-		// 2. Display math block ($$ ... $$)
-		if (/^\s*\$\$/.test(line)) {
+		// 2. Display math block $$ ... $$
+		if (trimmed.startsWith("$$")) {
 			flushProse();
-			const mathLines = [line];
-			const singleLineClosed = /^\s*\$\$.+\$\$\s*$/.test(line);
+			const blockLines = [line];
 			i += 1;
-			if (!singleLineClosed) {
+			if (!trimmed.endsWith("$$") || trimmed === "$$") {
 				while (i < lines.length) {
-					mathLines.push(lines[i]);
-					if (/\$\$\s*$/.test(lines[i])) {
-						i += 1;
-						break;
-					}
+					const cur = lines[i] ?? "";
+					blockLines.push(cur);
 					i += 1;
+					if (cur.trim().endsWith("$$")) break;
 				}
 			}
-			blocks.push({ kind: "atomic", text: mathLines.join("\n").trim() });
+			units.push({ kind: "math", text: blockLines.join("\n") });
 			continue;
 		}
 
-		// 3. Markdown table (header row + separator row with --- and |)
-		if (i + 1 < lines.length && isTableRow(line) && isTableSeparator(lines[i + 1])) {
+		// 3. Markdown table (at least 2 consecutive `| ... |` lines)
+		if (isMarkdownTableLine(trimmed) && isMarkdownTableLine((lines[i + 1] ?? "").trim())) {
 			flushProse();
-			const tableLines = [line, lines[i + 1]];
-			i += 2;
-			while (i < lines.length && isTableRow(lines[i])) {
-				tableLines.push(lines[i]);
+			const tableLines: string[] = [];
+			while (i < lines.length && isMarkdownTableLine((lines[i] ?? "").trim())) {
+				tableLines.push(lines[i]!);
 				i += 1;
 			}
-			blocks.push({ kind: "atomic", text: tableLines.join("\n").trim() });
+			units.push({ kind: "table", text: tableLines.join("\n") });
 			continue;
 		}
 
-		proseLines.push(line);
+		proseBuf.push(line);
 		i += 1;
 	}
 
 	flushProse();
-	return blocks;
+	return units;
 }
 
-function splitParagraphBySentences(paragraph: string, targetTokens: number, maxTokens: number): string[] {
+function isMarkdownTableLine(trimmedLine: string): boolean {
+	return trimmedLine.startsWith("|") && trimmedLine.includes("|", 1);
+}
+
+function splitLongProseParagraphBySentences(paragraph: string, targetMaxTokens: number, hardCapTokens: number): string[] {
 	const sentences = paragraph
-		.split(/(?<=[。！？.!?\n])/)
+		.split(/(?<=[。！？；.!?;])\s*|\n+/)
 		.map((s) => s.trim())
-		.filter((s) => s.length > 0);
+		.filter(Boolean);
 
-	if (sentences.length <= 1) {
-		return splitByCharBudget(paragraph, maxTokens);
-	}
+	const out: string[] = [];
+	let cur = "";
 
-	const chunks: string[] = [];
-	let current = "";
 	for (const sent of sentences) {
-		if (estimateTextTokens(sent) > maxTokens) {
-			if (current) {
-				chunks.push(current);
-				current = "";
+		if (!cur) {
+			if (estimateTextTokens(sent) <= hardCapTokens) {
+				cur = sent;
+			} else {
+				// Single giant unpunctuated run: slice cleanly by character budget
+				const chars = Array.from(sent);
+				const step = Math.max(100, Math.floor(targetMaxTokens * 0.9));
+				for (let k = 0; k < chars.length; k += step) {
+					out.push(chars.slice(k, k + step).join(""));
+				}
 			}
-			chunks.push(...splitByCharBudget(sent, maxTokens));
 			continue;
 		}
-
-		const candidate = current ? `${current} ${sent}` : sent;
-		if (current && estimateTextTokens(candidate) > targetTokens) {
-			chunks.push(current);
-			current = sent;
+		const candidate = `${cur}${/^[A-Za-z0-9]/.test(sent) ? " " : ""}${sent}`;
+		if (estimateTextTokens(candidate) <= targetMaxTokens) {
+			cur = candidate;
 		} else {
-			current = candidate;
+			out.push(cur);
+			cur = sent;
 		}
 	}
-	if (current) chunks.push(current);
-	return chunks;
-}
-
-function splitByLines(text: string, maxTokens: number): string[] {
-	const lines = text.split(/\r?\n/);
-	const out: string[] = [];
-	let current: string[] = [];
-	let tokens = 0;
-	for (const line of lines) {
-		const t = estimateTextTokens(line);
-		if (current.length > 0 && tokens + t > maxTokens) {
-			out.push(current.join("\n"));
-			current = [];
-			tokens = 0;
-		}
-		current.push(line);
-		tokens += t;
-	}
-	if (current.length > 0) out.push(current.join("\n"));
+	if (cur) out.push(cur);
 	return out;
 }
 
-function splitByCharBudget(text: string, maxTokens: number): string[] {
-	const chunks: string[] = [];
-	let start = 0;
-	while (start < text.length) {
-		let end = Math.min(text.length, start + Math.max(100, Math.floor(maxTokens * 0.8)));
-		while (end < text.length && estimateTextTokens(text.slice(start, end + 40)) <= maxTokens) {
-			end = Math.min(text.length, end + 40);
-		}
-		while (end > start + 20 && estimateTextTokens(text.slice(start, end)) > maxTokens) {
-			end -= 20;
-		}
-		chunks.push(text.slice(start, end).trim());
-		start = end;
+function extractProseTailOverlap(text: string, overlapBudgetTokens: number): string {
+	const sentences = text
+		.split(/(?<=[。！？；.!?;])\s*|\n+/)
+		.map((s) => s.trim())
+		.filter(Boolean);
+	if (sentences.length <= 1) return "";
+	const tail: string[] = [];
+	let used = 0;
+	for (let i = sentences.length - 1; i >= 1; i--) {
+		const s = sentences[i]!;
+		const t = estimateTextTokens(s);
+		if (used + t > overlapBudgetTokens) break;
+		tail.unshift(s);
+		used += t;
 	}
-	return chunks.filter((c) => c.length > 0);
+	return tail.join(" ");
 }
 
-function extractTailOverlap(text: string, ratio: number): string {
-	// Skip taking raw half-broken code/table lines as overlap; prefer prose tail lines.
-	if (text.trimEnd().endsWith("```") || text.trimEnd().endsWith("|")) {
-		return "";
-	}
-	const targetChars = Math.min(140, Math.max(40, Math.round(text.length * ratio)));
-	if (text.length <= targetChars) return "";
-	const tail = text.slice(-targetChars);
-	const boundary = tail.search(/[。！？.!?\n]/);
-	if (boundary > 0 && boundary < tail.length - 15) {
-		return tail.slice(boundary + 1).trim();
-	}
-	return tail.trim();
+function formatPageRange(start?: number, end?: number): string | null {
+	if (start === undefined) return null;
+	if (end === undefined || end === start) return `${start}`;
+	return `${start}-${end}`;
 }
 
-function isTableRow(line: string): boolean {
-	const trimmed = line.trim();
-	return trimmed.includes("|") && trimmed.replace(/\|/g, "").trim().length > 0;
-}
-
-function isTableSeparator(line: string): boolean {
-	const trimmed = line.trim();
-	return /^\|?[\s:]*-{3,}[\s:]*(?:\|[\s:]*-{3,}[\s:]*)+\|?$/.test(trimmed);
-}
-
-function makeChunkId(relPath: string, chunkIndex: number, content: string): string {
-	const hash = createHash("sha256").update(relPath).update(`#${chunkIndex}:`).update(content).digest("hex");
-	return `chk-${hash.slice(0, 16)}`;
+function makeDeterministicChunkId(relPath: string, seq: number): string {
+	const digest = createHash("sha256").update(`${relPath}#${seq}`).digest("hex").slice(0, 16);
+	return `chk-${digest}`;
 }

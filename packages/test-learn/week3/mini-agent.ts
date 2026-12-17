@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises";
-import type { Context, Message, Tool, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Message, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { obj, str } from "@earendil-works/pi-schema";
 
@@ -49,6 +49,14 @@ export interface RunAgentOptions {
 	signal?: AbortSignal;
 }
 
+// 辅助函数：从模型回复中提取纯文本（主循环正常结束 & 超限收尾总结都会用到）
+function extractText(reply: AssistantMessage): string {
+	return reply.content
+		.filter((item) => item.type === "text")
+		.map((item) => item.text)
+		.join("\n");
+}
+
 // 3. Agent 主循环
 async function runAgent(userInput: string, options: RunAgentOptions = {}): Promise<string> {
 	const maxTurns = options.maxTurns ?? 10;
@@ -72,11 +80,11 @@ async function runAgent(userInput: string, options: RunAgentOptions = {}): Promi
 	let turn = 0;
 
 	while (true) {
-		// TODO 1: 最大轮数限制
-		// 递增 turn 并检查是否超过 maxTurns，超过时退出循环（抛错或返回提示）
+		// TODO 1a: 最大轮数限制（方式 B）
+		// 超过 maxTurns 时，跳出循环（break），进入下方的“收尾总结”阶段
 		turn++;
 		if (turn > maxTurns) {
-			throw new Error(`超过最大轮数限制 (${maxTurns})，任务中止`);
+			break;
 		}
 
 		// TODO 3b: 取消检查（模型调用前）
@@ -98,10 +106,7 @@ async function runAgent(userInput: string, options: RunAgentOptions = {}): Promi
 
 		// 如果模型没有要求调用工具，说明已经得出最终答案，直接提取文本返回
 		if (toolCalls.length === 0) {
-			return reply.content
-				.filter((item) => item.type === "text")
-				.map((item) => item.text)
-				.join("\n");
+			return extractText(reply);
 		}
 
 		for (const item of toolCalls) {
@@ -124,6 +129,15 @@ async function runAgent(userInput: string, options: RunAgentOptions = {}): Promi
 			});
 		}
 	}
+
+	// TODO 1b: 超出最大轮数后的收尾总结（方式 B）
+	// 走到这里说明经过 maxTurns 轮工具调用后仍未结束，请按下面 4 步完成核心逻辑：
+	// 1. 先检查取消状态：如果 signal?.aborted 为 true，直接按取消处理（不再发请求）
+	// 2. 向 messages 中 push 一条 role: "user" 的收尾提示，例如：
+	//    "已达到最大轮数限制，请根据目前已获取的信息直接总结并回答用户，不要再调用工具。"
+	// 3. 构造不带 tools 的 Context（只传 { systemPrompt, messages }），调用 models.complete(model, finalContext, { signal })
+	// 4. 检查 finalReply.stopReason（处理 "aborted" / "error"），最后 return extractText(finalReply)
+	throw new Error("TODO 1b: 请实现超限后的收尾总结逻辑");
 }
 
 async function main(): Promise<void> {

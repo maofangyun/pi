@@ -1,56 +1,47 @@
 ---
 name: note-organization
-description: 个人 Markdown 笔记整理、PDF 提炼归档、YAML frontmatter 规范化、双向链接维护与 _index.md 目录同步的标准操作流程。当用户要求整理笔记、归档资料、提炼 PDF 笔记或重构知识库目录时使用。
+description: 个人 Markdown 笔记整理、PDF 提炼归档、YAML frontmatter（含 source_doc）规范化、双向链接、统一引用锚点与 _index.md 标记区维护的标准操作流程。当用户要求整理笔记、归档资料、提炼 PDF 笔记或批量重构知识库目录时使用。
 ---
 
 # 个人笔记整理标准操作流程（SOP）
 
-## 1. 目录与边界纪律
+## 1. 四区边界与单仓无分支审批纪律
 
-- **原始证据区（只读）**：`evidence/raw_pdfs/` 与 `evidence/sessions/` 严禁修改、重命名或删除。
-- **知识真相源（受控读写）**：所有提炼后的笔记一律写入 `knowledge/notes/`（或用户配置的 `notesDir`），并纳入 Git 版本管理。
-- 修改已有笔记正文或大规模调整目录前，先展示最小变更范围与 diff 摘要，经用户确认后再合入主分支。
+- **原始资料区（严格只读）**：`evidence/raw_docs/`、`evidence/parsed_cache/`、`evidence/artifacts/` 与 `evidence/sessions/` 严禁修改、覆盖或删除。
+- **知识真相源（单一 Git 仓 `main` 分支）**：
+  - `knowledge/notes/`：**单轮新建 `<= 3` 篇**（确认不重名、零覆盖风险）可免弹窗直接写入并自动限定路径 Git 提交；
+  - 修改、移动、重命名或删除已有笔记，或**单轮批量新建/整理 `> 3` 篇笔记**，必须优先使用 **`apply_note_changeset(operations, commitMessage)`** 工具提交单次汇总 Diff 面板交用户审批；
+  - `knowledge/experience/*.md`（程序记忆避坑经验）：**无论新建还是修改，一律强制人工 Diff 审批**，且必须包含 `title`、`when_to_use`、`tags`、`status: active | deprecated` frontmatter（单篇建议 `<= 600` 字）。
 
-## 2. YAML Frontmatter 规范
+## 2. YAML Frontmatter 与 `source_doc` 同源关联
 
-每篇新建或整理后的 Markdown 笔记顶部必须包含合法的 YAML frontmatter：
+每篇新建或整理后的 `knowledge/notes/**/*.md` 顶部必须包含合法的 YAML frontmatter：
 
 ```yaml
 ---
 title: "笔记主标题"
-tags:
-  - 领域标签
-  - 主题标签
-date: 2026-11-28
-updated: 2026-11-28
-aliases:
-  - 常用别名
-sources:
-  - "evidence/raw_pdfs/example.pdf#p12-p15"
+tags: ["领域标签", "主题标签"]
+date: "2026-11-26"
+aliases: ["常用别名"]
+source_doc: "raw_docs/finance/q4-report.pdf"
 ---
 ```
 
-约束：
-1. `title`、`tags`、`date` 为必填字段；日期统一使用 `YYYY-MM-DD`。
-2. 禁止在 frontmatter 中使用未转义的冒号导致 YAML 语法损坏。
+1. `title`、`tags`、`date`（`YYYY-MM-DD`）为必填字段；
+2. 若笔记提炼自 `evidence/raw_docs/` 中的一篇或多篇原始资料，必须填写 `source_doc`（字符串或字符串数组，支持 `raw_docs/...` 或 `evidence/raw_docs/...`），以便混合检索执行同源簇席位限流。
 
-## 3. 结构、双向链接与出处引用
+## 3. 标题树、双向链接与统一引用锚点（PA-CTX-05 / KNO-005）
 
-1. **清晰标题树**：正文遵循单一 `# H1`（与 `title` 一致）-> `## H2` -> `### H3` 层级，避免跳级标题，利于后续结构感知分块与混合 RAG 检索。
-2. **双向链接**：关联已有概念或笔记时使用 `[[目标笔记名]]` 或 `[[目录/笔记名|显示名]]`；写入前先核对目标笔记是否存在，不凭空制造断链。
-3. **精确出处**：
-   - 来自 PDF 的关键结论、数据与原话必须附页码出处，如 `[来源: evidence/raw_pdfs/report.pdf#p14]` 或 `[来源: evidence/raw_pdfs/report.pdf#p14-p16]`；
-   - 来自外部网页的内容必须附原始 URL 与访问日期；
-   - 严禁编造未读取页码或不存在的文件路径。
-4. **事实 / 推断 / 待核验区分（KNO-005）**：
-   - 有原文/页码/URL 支撑的内容标注为确定**事实**并附出处；
-   - 基于多份材料归纳的推论显式标注为**推断**；
-   - 证据不足或来源存在冲突的条目必须归入**待核验假设**并列出冲突来源，严禁静默定论。
+1. **清晰标题层级**：正文遵循 `# H1` → `## H2` → `### H3`，避免跳级标题，保护代码块与表格完整。
+2. **双向链接 `[[...]]`**：关联既有笔记使用 `[[子目录/文件名]]` 或 `[[子目录/文件名|显示别名]]`；遇到同名笔记必须补全相对 `knowledge/notes/` 的子目录路径消除歧义。
+3. **统一结构化引用锚点**：
+   - 笔记/章节：`[来源: notes/finance/csv-guide.md#编码规范]`
+   - PDF 单页或跨页：`[来源: raw_docs/finance/q4-report.pdf#p12]`、`[来源: raw_docs/finance/q4-report.pdf#p12-14]`
+   - 情景记忆：`[来源: memory:evt-01J...]`
+   - 网页：`[来源: https://example.com/doc]`
+4. **事实 / 推断 / 未验证假设区分（KNO-005）**：有明确锚点支撑的记为**事实**；跨源归纳显式标注为**推断**；证据不足或来源冲突必须单列为**待核验假设**。
 
-## 4. 目录索引 `_index.md` 同步与自检
+## 4. `knowledge/notes/_index.md` 标记区维护
 
-1. 新增、移动或归档笔记后，同步更新所在目录及根目录 `knowledge/notes/_index.md` 的 L0/L1 一句话概览。
-2. 写入完成后自检：
-   - YAML frontmatter 可被标准 YAML 解析器无错解析；
-   - 所有 `[[...]]` 内部链接有明确目标或标记为待建条目；
-   - 原始只读证据区零改动。
+- `knowledge/notes/_index.md` 中 `<!-- auto-index:start -->` 与 `<!-- auto-index:end -->` 之间的内容由索引器自动同步刷新；
+- 若需补充人工分类说明，请写在标记区之外，严禁破坏起止标记注释。

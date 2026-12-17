@@ -7,7 +7,6 @@ import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_EGRESS_POLICY_CONFIG, type EgressPolicyConfig } from "../config.ts";
 import type { AssistantRuntime } from "../extension.ts";
-import { scanTextForSecrets } from "../memory/secret-guard.ts";
 import type { HitlAuditStore } from "../tools/hitl.ts";
 
 export type EgressEvaluationResult =
@@ -40,7 +39,7 @@ export interface AttachEgressGuardOptions {
 }
 
 const EGRESS_TOOLS = new Set(["fetch_url", "web_search", "mcp_call"]);
-const PRIVATE_READ_TOOLS = new Set(["read", "grep", "search_knowledge", "search_memory"]);
+const PRIVATE_READ_TOOLS = new Set(["read", "grep", "search_knowledge", "search_memory", "memory_search", "memory_get"]);
 const MAX_STORED_NGRAMS = 50_000;
 const DEFAULT_NGRAM_SIZE = 12;
 
@@ -93,11 +92,19 @@ export class EgressGuard {
 	private readonly onAuditEvent?: (event: EgressAuditEvent) => void;
 
 	constructor(policy: Partial<EgressPolicyConfig> = {}, onAuditEvent?: (event: EgressAuditEvent) => void) {
+		const allowDomains = policy.allowDomains ?? policy.allowedDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.allowDomains;
+		const denyDomains = policy.denyDomains ?? policy.blockedDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.denyDomains;
+		const maxParamLength = policy.maxParamLength ?? policy.maxUrlLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxParamLength;
+		const maxBodyLength = policy.maxBodyLength ?? policy.maxBodyBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyLength;
 		this.policy = {
-			allowDomains: policy.allowDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.allowDomains,
-			denyDomains: policy.denyDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.denyDomains,
-			maxParamLength: policy.maxParamLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxParamLength,
-			maxBodyLength: policy.maxBodyLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyLength,
+			allowedDomains: allowDomains,
+			blockedDomains: denyDomains,
+			maxUrlLength: maxParamLength,
+			maxBodyBytes: maxBodyLength,
+			allowDomains,
+			denyDomains,
+			maxParamLength,
+			maxBodyLength,
 		};
 		this.onAuditEvent = onAuditEvent;
 	}
@@ -149,18 +156,17 @@ export class EgressGuard {
 			});
 		}
 
-		// 2. Secret-guard scan on outbound URL/query/body
+		// 2. Known credential token prefix guard on outbound URL/query/body
 		const combinedOutbound = [extracted.urlString, extracted.paramText, extracted.bodyText]
 			.filter(Boolean)
 			.join("\n");
-		const secrets = scanTextForSecrets(combinedOutbound);
-		if (secrets.matches.length > 0) {
-			const labels = [...new Set(secrets.matches.map((s) => s.kind))].join(", ");
+		const keyPrefixMatch = /\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{24,}|AKIA[0-9A-Z]{16})\b/.exec(combinedOutbound);
+		if (keyPrefixMatch) {
 			return this.recordAndReturn(req, {
 				action: "block",
 				domain,
 				rule: "secret_exfiltration",
-				reason: `出站防外泄拦截 (PA-SEC-06)：出站参数中检测到疑似敏感凭据（${labels}），已阻断外发。`,
+				reason: "出站防外泄拦截 (PA-SEC-06)：出站参数中检测到疑似 API Key/Token 凭据特征，已阻断外发。",
 			});
 		}
 
@@ -273,7 +279,7 @@ export function attachEgressGuard(
 			input: event.input as Record<string, unknown>,
 			tainted: activeRun?.tainted ?? false,
 			runId: activeRun?.runId,
-			searchBaseUrl: runtime.config.search?.baseUrl,
+			searchBaseUrl: runtime.config.models.search?.baseUrl,
 		});
 
 		if (evalResult.action === "block") {

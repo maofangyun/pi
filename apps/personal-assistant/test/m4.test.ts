@@ -424,7 +424,7 @@ describe("M4 External tools: web_search, fetch_url, analyze_visual, HITL, and la
 		expect(fetched.ok).toBe(true);
 		if (fetched.ok) {
 			expect(fetched.artifactPath).toBeDefined();
-			expect(fetched.text).toContain("[L1 输出已落盘冻结");
+			expect(fetched.text).toContain("[C1 已落盘冻结预览");
 			const fullOnDisk = readFileSync(fetched.artifactPath!, "utf8");
 			expect(fullOnDisk).toContain('<external_content source="https://example.org/long-article">');
 			expect(fullOnDisk).toContain("# 报告标题");

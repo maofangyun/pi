@@ -1,57 +1,74 @@
-// Schema version registry, validation, and embedding/chunking signature checks (PA-NFR-03).
+// Schema version registry, validation, and index_meta compatibility checks (PA-NFR-03).
+
+import { AssistantError } from "../errors.ts";
 
 export type SchemaEntityKind =
+	| "config"
 	| "profile"
+	| "suppressed"
+	| "profile_archive"
 	| "events"
 	| "checkpoint"
 	| "approval"
 	| "trace"
+	| "index_meta"
+	| "parsed_cache"
 	| "index_manifest"
 	| "cost_ledger";
 
 export const CURRENT_SCHEMA_VERSIONS: Readonly<Record<SchemaEntityKind, number>> = {
-	profile: 2,
-	events: 2,
-	checkpoint: 2,
-	approval: 2,
-	trace: 2,
+	config: 1,
+	profile: 1,
+	suppressed: 1,
+	profile_archive: 1,
+	events: 1,
+	checkpoint: 1,
+	approval: 1,
+	trace: 1,
+	index_meta: 1,
+	parsed_cache: 1,
 	index_manifest: 2,
 	cost_ledger: 1,
 };
 
 export interface IndexEmbeddingSignature {
+	schemaVersion?: number;
 	embedModel: string;
-	rerankModel: string;
+	embeddingDim?: number;
+	rerankModel?: string;
 	tokenizerVersion: string;
 	chunkParamsVersion: string;
 }
 
-export const CURRENT_TOKENIZER_VERSION = "intl-zh-cn-bigram-v1";
-export const CURRENT_CHUNK_PARAMS_VERSION = "recursive-500-800-1200-15pct-v1";
+export const CURRENT_TOKENIZER_VERSION = "intl-zh-cn-word-v1";
+export const CURRENT_CHUNK_PARAMS_VERSION = "struct-350-600-800-1200-15pct-v2";
+export const DEFAULT_EMBEDDING_DIM = 1024;
 
 export type SchemaCheckResult =
-	| { status: "current"; version: number }
-	| { status: "needs_migration"; foundVersion: number; expectedVersion: number; message: string };
+	| { kind: "current"; status: "current"; version: number }
+	| { kind: "needs_migration"; status: "needs_migration"; foundVersion: number; expectedVersion: number; message: string };
 
-export class SchemaVersionError extends Error {
+export class SchemaVersionError extends AssistantError {
 	readonly entity: SchemaEntityKind;
 	readonly foundVersion: number;
 	readonly expectedVersion: number;
-	readonly kind: "outdated" | "unsupported_future";
+	readonly reasonKind: "outdated" | "unsupported_future";
 
 	constructor(
 		entity: SchemaEntityKind,
 		foundVersion: number,
 		expectedVersion: number,
-		kind: "outdated" | "unsupported_future",
+		reasonKind: "outdated" | "unsupported_future",
 		message: string,
 	) {
-		super(message);
+		super("SCHEMA_VERSION_MISMATCH", message, {
+			details: { entity, foundVersion, expectedVersion, reasonKind },
+		});
 		this.name = "SchemaVersionError";
 		this.entity = entity;
 		this.foundVersion = foundVersion;
 		this.expectedVersion = expectedVersion;
-		this.kind = kind;
+		this.reasonKind = reasonKind;
 	}
 }
 
@@ -62,10 +79,10 @@ export function checkSchemaVersion(
 	options: { rejectOutdated?: boolean } = {},
 ): SchemaCheckResult {
 	const expected = CURRENT_SCHEMA_VERSIONS[entity];
-	const actual = typeof foundVersion === "number" && Number.isInteger(foundVersion) ? foundVersion : 1;
+	const actual = typeof foundVersion === "number" && Number.isInteger(foundVersion) ? foundVersion : expected;
 
 	if (actual === expected) {
-		return { status: "current", version: actual };
+		return { kind: "current", status: "current", version: actual };
 	}
 
 	if (actual > expected) {
@@ -83,6 +100,7 @@ export function checkSchemaVersion(
 		throw new SchemaVersionError(entity, actual, expected, "outdated", message);
 	}
 	return {
+		kind: "needs_migration",
 		status: "needs_migration",
 		foundVersion: actual,
 		expectedVersion: expected,
@@ -90,7 +108,7 @@ export function checkSchemaVersion(
 	};
 }
 
-/** Check whether stored vector index signature matches current embedding/reranker/tokenizer/chunking settings. */
+/** Check whether stored index_meta signature matches current embedding/dimension/tokenizer/chunking settings. */
 export function checkIndexSignatureCompatibility(
 	stored: Partial<IndexEmbeddingSignature> | undefined,
 	current: IndexEmbeddingSignature,
@@ -99,25 +117,33 @@ export function checkIndexSignatureCompatibility(
 		return {
 			compatible: false,
 			changedFields: ["signature_missing"],
-			reason:
-				"旧版 manifest.json 缺少嵌入模型与切分参数版本签名，向量索引已标记失效，请运行 /reindex --full 全量重建。",
+			reason: "index_meta 缺少嵌入模型与切分参数版本签名，索引已标记失效，请运行 /reindex 重建。",
 		};
 	}
 
 	const changedFields: string[] = [];
-	if (stored.embedModel !== current.embedModel) {
-		changedFields.push(`embedModel (${stored.embedModel ?? "none"} -> ${current.embedModel})`);
+	const expectedVer = current.schemaVersion ?? CURRENT_SCHEMA_VERSIONS.index_meta;
+	if (stored.schemaVersion !== undefined && stored.schemaVersion !== expectedVer) {
+		changedFields.push(`schema_version (${stored.schemaVersion} -> ${expectedVer})`);
 	}
-	if (stored.rerankModel !== current.rerankModel) {
-		changedFields.push(`rerankModel (${stored.rerankModel ?? "none"} -> ${current.rerankModel})`);
+	if (stored.embedModel !== current.embedModel) {
+		changedFields.push(`embedding_model (${stored.embedModel ?? "none"} -> ${current.embedModel})`);
+	}
+	if (
+		current.embeddingDim !== undefined &&
+		stored.embeddingDim !== undefined &&
+		stored.embeddingDim !== current.embeddingDim
+	) {
+		changedFields.push(`embedding_dim (${stored.embeddingDim} -> ${current.embeddingDim})`);
+	}
+	if (current.rerankModel !== undefined && stored.rerankModel !== undefined && stored.rerankModel !== current.rerankModel) {
+		changedFields.push(`rerank_model (${stored.rerankModel} -> ${current.rerankModel})`);
 	}
 	if (stored.tokenizerVersion !== current.tokenizerVersion) {
-		changedFields.push(`tokenizerVersion (${stored.tokenizerVersion ?? "none"} -> ${current.tokenizerVersion})`);
+		changedFields.push(`tokenizer (${stored.tokenizerVersion ?? "none"} -> ${current.tokenizerVersion})`);
 	}
 	if (stored.chunkParamsVersion !== current.chunkParamsVersion) {
-		changedFields.push(
-			`chunkParamsVersion (${stored.chunkParamsVersion ?? "none"} -> ${current.chunkParamsVersion})`,
-		);
+		changedFields.push(`chunk_params (${stored.chunkParamsVersion ?? "none"} -> ${current.chunkParamsVersion})`);
 	}
 
 	if (changedFields.length === 0) {
@@ -127,6 +153,6 @@ export function checkIndexSignatureCompatibility(
 	return {
 		compatible: false,
 		changedFields,
-		reason: `索引参数版本已变更（${changedFields.join(", ")}），禁止混用新旧向量，请运行 /reindex --full 全量重建向量索引。`,
+		reason: `索引元信息参数已变更（${changedFields.join(", ")}），严禁混用新旧向量，请运行 /reindex 重建索引。`,
 	};
 }

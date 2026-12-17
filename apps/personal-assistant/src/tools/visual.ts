@@ -7,24 +7,19 @@ import { extname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-	type CloudBoundaryConfig,
-	DEFAULT_CLOUD_BOUNDARY_CONFIG,
 	DEFAULT_MEDIA_LIMITS_CONFIG,
 	type MediaLimitsConfig,
 	type OptionalApiProviderConfig,
 } from "../config.ts";
 import type { AssistantRuntime } from "../extension.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
-import { isCloudDeniedDocument } from "../security/cloud-boundary.ts";
 
 export interface VisualToolOptions {
 	fetchFn?: typeof fetch;
 	env?: NodeJS.ProcessEnv;
 	timeoutMs?: number;
 	mediaLimits?: Partial<MediaLimitsConfig>;
-	cloudBoundary?: CloudBoundaryConfig;
 	credentialStore?: CredentialStore;
-	allowCloudDenyOverride?: boolean;
 	/** Optional PDF page renderer returning PNG bytes (injectable for Docker/tests). */
 	renderPdfPageToPng?: (pdfPath: string, page: number) => Buffer;
 }
@@ -143,25 +138,13 @@ export async function executeAnalyzeVisual(
 	options: VisualToolOptions = {},
 ): Promise<{ ok: true; answer: string; provenance: string } | { ok: false; message: string }> {
 	const resolvedPath = resolve(input.filePath);
-	const cloudBoundary = options.cloudBoundary ?? DEFAULT_CLOUD_BOUNDARY_CONFIG;
-	if (
-		!options.allowCloudDenyOverride &&
-		(isCloudDeniedDocument(input.filePath, cloudBoundary) || isCloudDeniedDocument(resolvedPath, cloudBoundary))
-	) {
-		return {
-			ok: false,
-			message: `云端外发边界拦截 (PA-SEC-07)：目标文件 "${input.filePath}" 位于 cloud: deny 禁止外发目录，拒绝调用云端视觉 API。请改用本地 OCR 通道（cloudBoundary.ocrChannel="local"）或经人工单次审批放行。`,
-		};
-	}
+	const modelName = visionConfig?.modelId ?? visionConfig?.model;
 
-	if (!visionConfig || !visionConfig.baseUrl || !visionConfig.model) {
-		const localHint =
-			cloudBoundary.ocrChannel === "local"
-				? "当前默认 OCR 通道为 local，如需云端视觉图表解读，请在 assistant.config.json 中配置 models.vision。"
-				: "请在 assistant.config.json 中配置 models.vision.baseUrl、models.vision.model 与 models.vision.credentialRef/apiKeyEnv，并通过 /doctor 检查配置状态。";
+	if (!visionConfig || !visionConfig.baseUrl || !modelName) {
 		return {
 			ok: false,
-			message: `云端视觉模型（models.vision）尚未配置。${localHint}`,
+			message:
+				"云端视觉模型（models.vision）尚未配置。请在 assistant.config.json 中配置 models.vision.baseUrl、models.vision.modelId 与 models.vision.credentialRef，并通过 /doctor 检查配置状态。",
 		};
 	}
 
@@ -242,7 +225,7 @@ export async function executeAnalyzeVisual(
 					...(apiKey ? { "x-api-key": apiKey } : {}),
 				},
 				body: JSON.stringify({
-					model: visionConfig.model,
+					model: modelName,
 					max_tokens: 1024,
 					messages: [
 						{
@@ -270,7 +253,7 @@ export async function executeAnalyzeVisual(
 					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 				},
 				body: JSON.stringify({
-					model: visionConfig.model,
+					model: modelName,
 					max_tokens: 1024,
 					messages: [
 						{
@@ -326,8 +309,7 @@ export function attachVisualTool(pi: ExtensionAPI, runtime: AssistantRuntime, op
 				},
 				{
 					...options,
-					mediaLimits: options.mediaLimits ?? runtime.config.mediaLimits,
-					cloudBoundary: options.cloudBoundary ?? runtime.config.cloudBoundary,
+					mediaLimits: options.mediaLimits ?? runtime.config.media,
 					credentialStore: options.credentialStore ?? runtime.credentialStore,
 				},
 			);

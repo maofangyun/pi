@@ -9,7 +9,6 @@ import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { AssistantRuntime } from "../extension.ts";
-import { redactSecretsInText } from "../memory/secret-guard.ts";
 import { stripCredentialsFromEnv } from "../secrets/credential-store.ts";
 import { classifyPath, createPathBoundaryPolicy, type PathBoundaryPolicy } from "../security/path-guard.ts";
 
@@ -194,8 +193,7 @@ export function executeClipboardRead(
 	if (res.exitCode !== 0) {
 		return { ok: false, message: `读取剪贴板失败：${res.stderr.trim() || `exit ${res.exitCode}`}` };
 	}
-	const redacted = redactSecretsInText(res.stdout);
-	return { ok: true, text: redacted.text, redactedCount: redacted.redactedCount };
+	return { ok: true, text: res.stdout, redactedCount: 0 };
 }
 
 /** Write plain text to the system clipboard (credentials stripped from subprocess environment). */

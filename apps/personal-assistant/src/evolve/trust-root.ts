@@ -41,8 +41,11 @@ const IMMUTABLE_TRUST_ROOT_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: str
 
 const ALLOWED_EVOLUTION_PATH_PATTERNS: ReadonlyArray<{ kind: EvolutionProposal["kind"]; pattern: RegExp }> = [
 	{ kind: "experience_doc", pattern: /^knowledge\/experience\/[a-z0-9._-]+\.md$/i },
-	{ kind: "skill_patch", pattern: /^skills\/[a-z0-9-]+\/SKILL\.md$/i },
-	{ kind: "deterministic_script", pattern: /^skills\/[a-z0-9-]+\/scripts\/[a-z0-9._-]+\.(?:py|ts|mjs|sh)$/i },
+	{ kind: "skill_patch", pattern: /^(?:knowledge\/)?skills\/[a-z0-9-]+\/SKILL\.md$/i },
+	{
+		kind: "deterministic_script",
+		pattern: /^(?:knowledge\/)?skills\/[a-z0-9-]+\/scripts\/[a-z0-9._-]+\.(?:py|ts|mjs|sh)$/i,
+	},
 ];
 
 const PROTECTED_BRANCHES = new Set(["main", "master"]);

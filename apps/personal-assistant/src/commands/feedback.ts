@@ -108,7 +108,7 @@ export class FeedbackStore {
 				model: params.runtime.config.models.main.model,
 				thinking: params.runtime.config.models.main.thinking,
 			},
-			features: { ...params.runtime.config.features },
+			features: { ...params.runtime.config.flags },
 			firstErrorStep: params.firstErrorStep ?? (slice.length > 0 ? slice[slice.length - 1].step : null),
 			errorCategory: inferFeedbackCategory(params.description),
 			trajectorySlice: slice,

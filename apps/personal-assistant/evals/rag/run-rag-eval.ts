@@ -6,9 +6,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadAssistantConfig } from "../../src/config.ts";
-import { HybridIndexStore } from "../../src/rag/index-store.ts";
-import { OllamaClient } from "../../src/rag/ollama-client.ts";
+import { KnowledgeDatabase } from "../../src/rag/knowledge-db.ts";
 import { HybridRetriever, type RetrievalMode, type RetrievedHit } from "../../src/rag/retriever.ts";
+import { SharedOllamaClient } from "../../src/runtime/ollama-client.ts";
 import { generateInteractiveHtmlReport } from "../../src/tools/html-report.ts";
 import { resolveWorkspacePaths } from "../../src/workspace.ts";
 
@@ -89,9 +89,6 @@ export function scoreRagQueryHits(
 			(rel) => normPath === rel || normPath.endsWith(`/${rel}`) || normPath.endsWith(rel),
 		);
 		if (!pathMatched) return false;
-		if (evalCase.expected_event_id && hit.eventId !== evalCase.expected_event_id) {
-			return false;
-		}
 		if (evalCase.expected_pages && evalCase.expected_pages.length > 0 && hit.pageRange) {
 			const [start, end] = hit.pageRange;
 			const overlaps = evalCase.expected_pages.some((p) => p >= start && p <= end);
@@ -275,9 +272,15 @@ export async function runRagEvalCli(argv: string[] = process.argv.slice(2)): Pro
 	const config = loadAssistantConfig({ workspaceDir });
 	const workspace = resolveWorkspacePaths(config.workspace);
 	const dataset = loadRagEvalDataset(datasetPath);
-	const store = new HybridIndexStore(workspace);
-	const client = new OllamaClient(config.ollama);
-	const retriever = new HybridRetriever(store, client, workspace.eventsDir);
+	const client = new SharedOllamaClient(config.models.ollama);
+	const store = new KnowledgeDatabase(workspace.knowledgeDbPath, {
+		embeddingModel: config.models.ollama.embeddingModel,
+		queryEmbedFn: (q) => client.embedQuery(q),
+		batchEmbedFn: (texts) => client.embedBackgroundBatch(texts),
+	});
+	const retriever = new HybridRetriever(store, {
+		queryEmbedFn: (q) => client.embedQuery(q),
+	});
 
 	try {
 		const report = await runRagAblationSuite(retriever, dataset);

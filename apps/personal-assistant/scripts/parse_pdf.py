@@ -90,6 +90,13 @@ def parse_pdf(pdf_path: Path) -> dict:
 
     doc = fitz.open(str(pdf_path))
     try:
+        if getattr(doc, "is_encrypted", False) or getattr(doc, "needs_pass", False):
+            return {
+                "title": pdf_path.stem,
+                "encrypted": True,
+                "page_count": 0,
+                "pages": [],
+            }
         metadata = doc.metadata or {}
         title = (metadata.get("title") or "").strip() or pdf_path.stem
         raw_texts: list[str] = []
@@ -123,7 +130,7 @@ def parse_pdf(pdf_path: Path) -> dict:
         pages_out: list[dict] = []
         for meta, cleaned_text in zip(raw_pages, cleaned_texts):
             effective_chars = len("".join(cleaned_text.split()))
-            needs_visual_ocr = effective_chars < 50 and meta["image_count"] > 0
+            needs_visual_ocr = effective_chars < 30
             pages_out.append(
                 {
                     "page": meta["page"],

@@ -1,155 +1,234 @@
-// Layer 2 memory store: ADD-only monthly episodic event log (knowledge/memory/events/YYYY-MM.jsonl)
-// with supersedes chain resolution and normal-shutdown automatic extraction.
+// M2 Episode Memory Append-Only Event Stream (`knowledge/memory/events/YYYY-MM.jsonl`)
+// with strict current-month tail append and filename + physical-line deterministic replay order (PA-MEM-07).
 
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { extractSourceIndex } from "../context/compaction.ts";
-import type { TodoItem } from "../context/todo.ts";
-import type { AssistantRuntime } from "../extension.ts";
-import { appendJsonlAtomic } from "../runtime/file-lock.ts";
-import { CURRENT_SCHEMA_VERSIONS } from "../runtime/schema-version.ts";
-import { assertNoPlaintextSecrets, redactSecretsInValue } from "./secret-guard.ts";
+import { join } from "node:path";
+import { AssistantError } from "../errors.ts";
+import { generateUlid } from "../runtime/ulid.ts";
+import { appendJsonlWithProperLockSync } from "../runtime/writer-lock.ts";
 
-export interface MemoryEvent {
-	schema_version?: number;
+export type EpisodeEventOp = "ADD" | "UPDATE" | "SUPERSEDE" | "DELETE";
+export type EpisodeConfidence = "verified" | "inferred" | "tentative";
+
+export interface EpisodeRawPointer {
+	session_id: string;
+	start_entry_id: string;
+	end_entry_id: string;
+}
+
+export interface EpisodeAddEvent {
 	id: string;
+	op: "ADD";
+	target_id: null;
 	session_id: string;
 	timestamp: string;
+	expires_at: string | null;
 	topic: string;
 	entities: string[];
+	project_key: string | null;
+	project_label: string | null;
+	confidence: EpisodeConfidence;
 	context_prefix: string;
 	summary: string;
 	decisions: string[];
-	open_items: string[];
+	open_loops: string[];
 	artifacts: string[];
-	supersedes: string | null;
-	evidence_ref: string;
+	raw_pointers: EpisodeRawPointer[];
 }
 
-export interface SupersedingInfo {
-	supersededById: string;
-	supersededAt: string;
-	annotation: string;
+export interface EpisodeUpdateEvent {
+	id: string;
+	op: "UPDATE";
+	/** Always points to the root card ID (initial ADD or SUPERSEDE `id`). */
+	target_id: string;
+	session_id: string;
+	timestamp: string;
+	// State snapshot fields: `undefined` (omitted) = keep existing; explicit `[]` or `null` = clear!
+	topic?: string;
+	summary?: string;
+	decisions?: string[];
+	open_loops?: string[];
+	confidence?: EpisodeConfidence;
+	expires_at?: string | null;
+	context_prefix?: string;
+	// Trace fields: deduplicated append!
+	entities?: string[];
+	artifacts?: string[];
+	raw_pointers?: EpisodeRawPointer[];
 }
 
-export interface AnnotatedMemoryEvent {
-	event: MemoryEvent;
-	supersededBy?: SupersedingInfo;
+export interface EpisodeSupersedeEvent {
+	/** Becomes the new active root card ID! */
+	id: string;
+	op: "SUPERSEDE";
+	/** Root ID of the old card being superseded in the same atomic transaction. */
+	target_id: string;
+	session_id: string;
+	timestamp: string;
+	expires_at: string | null;
+	topic: string;
+	entities: string[];
+	project_key: string | null;
+	project_label: string | null;
+	confidence: EpisodeConfidence;
+	context_prefix: string;
+	summary: string;
+	decisions: string[];
+	open_loops: string[];
+	artifacts: string[];
+	raw_pointers: EpisodeRawPointer[];
 }
 
-export interface AttachMemoryEventOptions {
-	/** Guard callback (wired by M5 resilience) that returns true on abnormal/error shutdowns. */
-	isAbnormalShutdown?: () => boolean;
-	/** Guard callback (wired by /memory off) returning false when memory recording is disabled. */
-	isMemoryEnabled?: (sessionId: string) => boolean;
-	/** Optional callback to obtain current session TODOs for open_items extraction. */
-	getTodos?: () => TodoItem[];
-	/** Optional callback invoked after an event is appended (e.g. incremental index update). */
-	onEventAppended?: (event: MemoryEvent, filePath: string) => void | Promise<void>;
+export interface EpisodeDeleteEvent {
+	id: string;
+	op: "DELETE";
+	/** Root ID of the active card being tombstoned (e.g. via `/memory forget <evt_id>`). */
+	target_id: string;
+	timestamp: string;
+	reason?: string;
 }
 
-export class EventValidationError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "EventValidationError";
+export type EpisodeMemoryEvent =
+	| EpisodeAddEvent
+	| EpisodeUpdateEvent
+	| EpisodeSupersedeEvent
+	| EpisodeDeleteEvent;
+
+export interface OrderedEpisodeEventEnvelope {
+	fileName: string;
+	lineNumber: number;
+	event: EpisodeMemoryEvent;
+}
+
+const MONTH_FILE_REGEX = /^\d{4}-\d{2}\.jsonl$/;
+
+/** Build deterministic context prefix `[YYYY-MM-DD 会话: <topic> | 实体: ...]` for M2 embedding & display. */
+export function buildEpisodeContextPrefix(dateIso: string, topic: string, entities: readonly string[]): string {
+	const ymd = dateIso.slice(0, 10);
+	const entPart = entities.length > 0 ? ` | 实体: ${entities.slice(0, 5).join(", ")}` : "";
+	return `[${ymd} 会话: ${topic.trim()}${entPart}]`;
+}
+
+/** Format `YYYY-MM` partition filename from a Date (always appends ONLY to current calendar month!). */
+export function formatEventMonthFileName(now = new Date()): string {
+	const y = now.getFullYear();
+	const m = String(now.getMonth() + 1).padStart(2, "0");
+	return `${y}-${m}.jsonl`;
+}
+
+/** Trust-boundary validator for parsed JSONL episode events. */
+export function parseAndValidateEpisodeEvent(raw: unknown, sourceLabel = "events"): EpisodeMemoryEvent {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		throw new AssistantError("CONFIG_INVALID", `M2 事件不是合法的 JSON 对象（${sourceLabel}）。`);
 	}
-}
-
-/** Validate an untrusted JSON object against the Layer 2 MemoryEvent schema. */
-export function validateMemoryEvent(raw: unknown, sourceLabel = "memory event"): MemoryEvent {
-	if (!isPlainRecord(raw)) {
-		throw new EventValidationError(`${sourceLabel} must be a JSON object.`);
+	const rec = raw as Record<string, unknown>;
+	const id = typeof rec.id === "string" ? rec.id.trim() : "";
+	const op = rec.op;
+	const timestamp = typeof rec.timestamp === "string" ? rec.timestamp.trim() : "";
+	if (!id || !timestamp) {
+		throw new AssistantError("CONFIG_INVALID", `M2 事件缺少必填 id 或 timestamp（${sourceLabel}）。`);
 	}
 
-	const id = requireNonEmptyString(raw.id, `${sourceLabel}.id`);
-	const session_id = requireNonEmptyString(raw.session_id, `${sourceLabel}.session_id`);
-	const timestamp = requireNonEmptyString(raw.timestamp, `${sourceLabel}.timestamp`);
-	const topic = requireNonEmptyString(raw.topic, `${sourceLabel}.topic`);
-	const summary = requireNonEmptyString(raw.summary, `${sourceLabel}.summary`);
-	const evidence_ref = requireNonEmptyString(raw.evidence_ref, `${sourceLabel}.evidence_ref`);
-	const entities = requireStringArray(raw.entities, `${sourceLabel}.entities`);
-	const decisions = requireStringArray(raw.decisions, `${sourceLabel}.decisions`);
-	const open_items = requireStringArray(raw.open_items, `${sourceLabel}.open_items`);
-	const artifacts = requireStringArray(raw.artifacts, `${sourceLabel}.artifacts`);
-
-	let supersedes: string | null = null;
-	if (raw.supersedes !== undefined && raw.supersedes !== null) {
-		if (typeof raw.supersedes !== "string" || raw.supersedes.trim().length === 0) {
-			throw new EventValidationError(`${sourceLabel}.supersedes must be a non-empty string or null.`);
+	if (op === "DELETE") {
+		const targetId = typeof rec.target_id === "string" ? rec.target_id.trim() : "";
+		if (!targetId) {
+			throw new AssistantError("CONFIG_INVALID", `M2 DELETE 事件缺少 target_id（${sourceLabel}）。`);
 		}
-		supersedes = raw.supersedes.trim();
+		return {
+			id,
+			op: "DELETE",
+			target_id: targetId,
+			timestamp,
+			...(typeof rec.reason === "string" ? { reason: rec.reason } : {}),
+		};
 	}
 
-	const datePart = formatDatePrefix(timestamp);
-	const rawPrefix = typeof raw.context_prefix === "string" ? raw.context_prefix.trim() : "";
-	const context_prefix = rawPrefix.length > 0 ? rawPrefix : buildEventContextPrefix(datePart, topic, entities);
+	if (op === "UPDATE") {
+		const targetId = typeof rec.target_id === "string" ? rec.target_id.trim() : "";
+		const sessionId = typeof rec.session_id === "string" ? rec.session_id.trim() : "unknown";
+		if (!targetId) {
+			throw new AssistantError("CONFIG_INVALID", `M2 UPDATE 事件缺少 target_id（${sourceLabel}）。`);
+		}
+		const evt: EpisodeUpdateEvent = {
+			id,
+			op: "UPDATE",
+			target_id: targetId,
+			session_id: sessionId,
+			timestamp,
+		};
+		if (Object.hasOwn(rec, "topic") && typeof rec.topic === "string") evt.topic = rec.topic.trim();
+		if (Object.hasOwn(rec, "summary") && typeof rec.summary === "string") evt.summary = rec.summary.trim();
+		if (Object.hasOwn(rec, "context_prefix") && typeof rec.context_prefix === "string") {
+			evt.context_prefix = rec.context_prefix.trim();
+		}
+		if (Object.hasOwn(rec, "confidence") && isConfidence(rec.confidence)) evt.confidence = rec.confidence;
+		if (Object.hasOwn(rec, "expires_at")) {
+			evt.expires_at = typeof rec.expires_at === "string" ? rec.expires_at : null;
+		}
+		if (Object.hasOwn(rec, "decisions") && Array.isArray(rec.decisions)) {
+			evt.decisions = toStringArray(rec.decisions);
+		}
+		if (Object.hasOwn(rec, "open_loops") && Array.isArray(rec.open_loops)) {
+			evt.open_loops = toStringArray(rec.open_loops);
+		}
+		if (Object.hasOwn(rec, "entities") && Array.isArray(rec.entities)) {
+			evt.entities = toStringArray(rec.entities);
+		}
+		if (Object.hasOwn(rec, "artifacts") && Array.isArray(rec.artifacts)) {
+			evt.artifacts = toStringArray(rec.artifacts);
+		}
+		if (Object.hasOwn(rec, "raw_pointers") && Array.isArray(rec.raw_pointers)) {
+			evt.raw_pointers = parseRawPointers(rec.raw_pointers);
+		}
+		return evt;
+	}
 
-	const schema_version =
-		typeof raw.schema_version === "number" && Number.isInteger(raw.schema_version) ? raw.schema_version : undefined;
+	if (op === "ADD" || op === "SUPERSEDE") {
+		const topic = typeof rec.topic === "string" ? rec.topic.trim() : "";
+		const summary = typeof rec.summary === "string" ? rec.summary.trim() : "";
+		if (!topic || !summary) {
+			throw new AssistantError("CONFIG_INVALID", `M2 ${op} 事件缺少 topic 或 summary（${sourceLabel}）。`);
+		}
+		const entities = toStringArray(rec.entities);
+		const common = {
+			id,
+			session_id: typeof rec.session_id === "string" ? rec.session_id.trim() : "unknown",
+			timestamp,
+			expires_at: typeof rec.expires_at === "string" ? rec.expires_at : null,
+			topic,
+			entities,
+			project_key: typeof rec.project_key === "string" ? rec.project_key : null,
+			project_label: typeof rec.project_label === "string" ? rec.project_label : null,
+			confidence: isConfidence(rec.confidence) ? rec.confidence : ("verified" as const),
+			context_prefix:
+				typeof rec.context_prefix === "string" && rec.context_prefix.trim()
+					? rec.context_prefix.trim()
+					: buildEpisodeContextPrefix(timestamp, topic, entities),
+			summary,
+			decisions: toStringArray(rec.decisions),
+			open_loops: toStringArray(rec.open_loops),
+			artifacts: toStringArray(rec.artifacts),
+			raw_pointers: parseRawPointers(rec.raw_pointers),
+		};
 
-	return {
-		...(schema_version !== undefined ? { schema_version } : {}),
-		id,
-		session_id,
-		timestamp,
-		topic,
-		entities,
-		context_prefix,
-		summary,
-		decisions,
-		open_items,
-		artifacts,
-		supersedes,
-		evidence_ref,
-	};
-}
+		if (op === "ADD") {
+			return { ...common, op: "ADD", target_id: null };
+		}
+		const targetId = typeof rec.target_id === "string" ? rec.target_id.trim() : "";
+		if (!targetId) {
+			throw new AssistantError("CONFIG_INVALID", `M2 SUPERSEDE 事件缺少被取代旧卡根 ID target_id（${sourceLabel}）。`);
+		}
+		return { ...common, op: "SUPERSEDE", target_id: targetId };
+	}
 
-/** Build the deterministic contextual retrieval prefix for a Layer 2 memory event. */
-export function buildEventContextPrefix(dateYmd: string, topic: string, entities: readonly string[]): string {
-	const entityPart = entities.length > 0 ? ` | 实体: ${entities.join(", ")}` : "";
-	return `[${dateYmd} 会话: ${topic}${entityPart}]`;
+	throw new AssistantError("CONFIG_INVALID", `未知的 M2 事件操作类型 op="${String(op)}"（${sourceLabel}）。`);
 }
 
 /**
- * Resolve supersedes chains across episodic events without deleting historical records.
- * Returns a map from superseded event ID -> the newest event that directly or transitively replaces it.
+ * M2 Append-Only Event Stream Store (`knowledge/memory/events/YYYY-MM.jsonl`):
+ * - Strictly appends ONLY to the tail of the current calendar month file (`now` month), NEVER rewriting past month files!
+ * - Loads events strictly sorted by `YYYY-MM.jsonl` filename ascending + physical line number ascending (immune to clock rollback).
  */
-export function resolveSupersedesMap(events: readonly MemoryEvent[]): Map<string, SupersedingInfo> {
-	const directReplacement = new Map<string, MemoryEvent>();
-	for (const evt of events) {
-		if (evt.supersedes) {
-			const existing = directReplacement.get(evt.supersedes);
-			if (!existing || evt.timestamp.localeCompare(existing.timestamp) >= 0) {
-				directReplacement.set(evt.supersedes, evt);
-			}
-		}
-	}
-
-	const resolved = new Map<string, SupersedingInfo>();
-	for (const evt of events) {
-		let current = directReplacement.get(evt.id);
-		if (!current) continue;
-		const visited = new Set<string>([evt.id]);
-		while (current && !visited.has(current.id)) {
-			visited.add(current.id);
-			const next = directReplacement.get(current.id);
-			if (!next) break;
-			current = next;
-		}
-		if (current) {
-			const dateYmd = formatDatePrefix(current.timestamp);
-			resolved.set(evt.id, {
-				supersededById: current.id,
-				supersededAt: current.timestamp,
-				annotation: `[已于 ${dateYmd} 被 ${current.id} 更新]`,
-			});
-		}
-	}
-	return resolved;
-}
-
-/** ADD-only Layer 2 episodic memory store under knowledge/memory/events/YYYY-MM.jsonl. */
 export class EventStore {
 	private readonly eventsDir: string;
 
@@ -157,233 +236,102 @@ export class EventStore {
 		this.eventsDir = eventsDir;
 	}
 
-	/** Strictly append a validated MemoryEvent to its monthly YYYY-MM.jsonl file (never mutates prior lines). */
-	append(event: Omit<MemoryEvent, "context_prefix"> & { context_prefix?: string }): {
-		event: MemoryEvent;
-		filePath: string;
-	} {
-		const validated: MemoryEvent = {
-			schema_version: event.schema_version ?? CURRENT_SCHEMA_VERSIONS.events,
-			...validateMemoryEvent(event),
-		};
-		const serialized = JSON.stringify(validated);
-		assertNoPlaintextSecrets(serialized, "knowledge/memory/events/");
-		mkdirSync(this.eventsDir, { recursive: true });
-		const monthKey = formatMonthKey(validated.timestamp);
-		const filePath = join(this.eventsDir, `${monthKey}.jsonl`);
-		appendJsonlAtomic(filePath, validated);
-		return { event: validated, filePath };
+	getEventsDir(): string {
+		return this.eventsDir;
 	}
 
-	/** Load all episodic events chronologically across all YYYY-MM.jsonl files. */
-	loadAll(): MemoryEvent[] {
-		if (!existsSync(this.eventsDir)) return [];
+	/** Generate a monotonic ULID event ID (`evt-01J...`). */
+	nextEventId(now = new Date()): string {
+		return generateUlid("evt", now.getTime());
+	}
 
+	/**
+	 * Append a validated M2 event ONLY to the tail of the current month file (`YYYY-MM.jsonl`).
+	 * Returns the written file path for path-scoped Git commit.
+	 */
+	appendEvent(event: EpisodeMemoryEvent, now = new Date()): { filePath: string; fileName: string; event: EpisodeMemoryEvent } {
+		const validated = parseAndValidateEpisodeEvent(event);
+		mkdirSync(this.eventsDir, { recursive: true });
+		const fileName = formatEventMonthFileName(now);
+		const filePath = join(this.eventsDir, fileName);
+		appendJsonlWithProperLockSync(filePath, validated);
+		return { filePath, fileName, event: validated };
+	}
+
+	/** Append a minimal `DELETE` tombstone event (used by `/memory forget <evt_id>`). */
+	appendDeleteTombstone(targetRootId: string, reason = "user_forget", now = new Date()): {
+		filePath: string;
+		event: EpisodeDeleteEvent;
+	} {
+		const evt: EpisodeDeleteEvent = {
+			id: this.nextEventId(now),
+			op: "DELETE",
+			target_id: targetRootId.trim(),
+			timestamp: now.toISOString(),
+			reason,
+		};
+		const res = this.appendEvent(evt, now);
+		return { filePath: res.filePath, event: evt };
+	}
+
+	/**
+	 * Load all events across `knowledge/memory/events/YYYY-MM.jsonl` strictly ordered by:
+	 * 1. `YYYY-MM.jsonl` filename ascending
+	 * 2. Physical 1-based line number ascending within each file.
+	 */
+	loadOrderedEvents(): OrderedEpisodeEventEnvelope[] {
+		if (!existsSync(this.eventsDir)) return [];
 		const files = readdirSync(this.eventsDir)
-			.filter((name) => name.endsWith(".jsonl"))
+			.filter((name) => MONTH_FILE_REGEX.test(name))
 			.sort((a, b) => a.localeCompare(b));
 
-		const events: MemoryEvent[] = [];
-		for (const file of files) {
-			const fullPath = join(this.eventsDir, file);
-			const lines = readFileSync(fullPath, "utf8").split(/\r?\n/);
-			for (let i = 0; i < lines.length; i++) {
-				const trimmed = lines[i].trim();
-				if (!trimmed) continue;
-				const parsed: unknown = JSON.parse(trimmed);
-				events.push(validateMemoryEvent(parsed, `${file}#L${i + 1}`));
+		const ordered: OrderedEpisodeEventEnvelope[] = [];
+		for (const fileName of files) {
+			const fullPath = join(this.eventsDir, fileName);
+			const content = readFileSync(fullPath, "utf8");
+			const lines = content.split(/\r?\n/);
+			for (let idx = 0; idx < lines.length; idx++) {
+				const line = lines[idx]?.trim();
+				if (!line || line.startsWith("#")) continue;
+				const parsed = JSON.parse(line) as unknown;
+				const event = parseAndValidateEpisodeEvent(parsed, `${fileName}:${idx + 1}`);
+				ordered.push({
+					fileName,
+					lineNumber: idx + 1,
+					event,
+				});
 			}
 		}
-
-		events.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-		return events;
-	}
-
-	/** Load all events annotated with supersedes status for retrieval rendering. */
-	loadAnnotated(): AnnotatedMemoryEvent[] {
-		const events = this.loadAll();
-		const supersedesMap = resolveSupersedesMap(events);
-		return events.map((event) => ({
-			event,
-			supersededBy: supersedesMap.get(event.id),
-		}));
-	}
-
-	/** Generate the next deterministic event ID for a given date (evt-YYYYMMDD-NNN). */
-	nextEventId(now = new Date()): string {
-		const ymd = formatCompactYmd(now);
-		const prefix = `evt-${ymd}-`;
-		const existing = this.loadAll().filter((evt) => evt.id.startsWith(prefix));
-		const nextNum = existing.length + 1;
-		return `${prefix}${String(nextNum).padStart(3, "0")}`;
+		return ordered;
 	}
 }
 
-/** Deterministically extract a structured Layer 2 MemoryEvent from a completed session branch. */
-export function extractSessionEventDraft(params: {
-	sessionId: string;
-	sessionFile?: string;
-	entries: readonly SessionEntry[];
-	todos?: readonly TodoItem[];
-	eventId: string;
-	now?: Date;
-}): MemoryEvent | undefined {
-	const userTexts: string[] = [];
-	const assistantTexts: string[] = [];
+function isConfidence(val: unknown): val is EpisodeConfidence {
+	return val === "verified" || val === "inferred" || val === "tentative";
+}
 
-	for (const entry of params.entries) {
-		if (entry.type !== "message") continue;
-		if (entry.message.role === "user") {
-			const text = extractMessageText(entry.message.content).trim();
-			if (text.length > 0 && !text.startsWith("<agent_status>")) {
-				userTexts.push(text);
-			}
-		} else if (entry.message.role === "assistant") {
-			const text = extractMessageText(entry.message.content).trim();
-			if (text.length > 0) {
-				assistantTexts.push(text);
-			}
+function toStringArray(val: unknown): string[] {
+	if (!Array.isArray(val)) return [];
+	return val.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((s) => s.trim());
+}
+
+function parseRawPointers(val: unknown): EpisodeRawPointer[] {
+	if (!Array.isArray(val)) return [];
+	const out: EpisodeRawPointer[] = [];
+	for (const item of val) {
+		if (typeof item !== "object" || item === null) continue;
+		const r = item as Record<string, unknown>;
+		if (
+			typeof r.session_id === "string" &&
+			typeof r.start_entry_id === "string" &&
+			typeof r.end_entry_id === "string"
+		) {
+			out.push({
+				session_id: r.session_id.trim(),
+				start_entry_id: r.start_entry_id.trim(),
+				end_entry_id: r.end_entry_id.trim(),
+			});
 		}
-	}
-
-	if (userTexts.length === 0) return undefined;
-
-	const now = params.now ?? new Date();
-	const timestamp = now.toISOString();
-	const firstPrompt = userTexts[0].replace(/\s+/g, " ").trim();
-	const topic = firstPrompt.length > 60 ? `${firstPrompt.slice(0, 57)}...` : firstPrompt;
-
-	const sourceIndex = extractSourceIndex(params.entries, []);
-	const artifacts = [...new Set([...sourceIndex.modifiedFiles, ...sourceIndex.artifacts])];
-
-	const entitySet = new Set<string>();
-	for (const p of [...sourceIndex.readFiles, ...sourceIndex.modifiedFiles]) {
-		const name = basename(p);
-		if (name) entitySet.add(name);
-	}
-	for (const pdf of sourceIndex.pdfPages) {
-		entitySet.add(pdf);
-	}
-	const entities = [...entitySet].slice(0, 12);
-
-	const todos = params.todos ?? [];
-	const decisions = todos.filter((t) => t.status === "completed").map((t) => t.title);
-	const open_items = todos.filter((t) => t.status === "pending" || t.status === "in_progress").map((t) => t.title);
-
-	const lastAssistant = assistantTexts[assistantTexts.length - 1] ?? "";
-	const conciseConclusion = lastAssistant.replace(/\s+/g, " ").trim().slice(0, 240);
-	const summary =
-		conciseConclusion.length > 0
-			? `围绕“${topic}”完成交互（共 ${userTexts.length} 轮用户输入）：${conciseConclusion}`
-			: `围绕“${topic}”完成交互（共 ${userTexts.length} 轮用户输入）。`;
-
-	const sessionRef = params.sessionFile
-		? `${params.sessionFile.replace(/\\/g, "/")}#L1-L${Math.max(1, params.entries.length)}`
-		: `evidence/sessions/${params.sessionId}.jsonl#L1-L${Math.max(1, params.entries.length)}`;
-
-	return validateMemoryEvent({
-		id: params.eventId,
-		session_id: params.sessionId,
-		timestamp,
-		topic,
-		entities,
-		context_prefix: buildEventContextPrefix(formatDatePrefix(timestamp), topic, entities),
-		summary,
-		decisions,
-		open_items,
-		artifacts,
-		supersedes: null,
-		evidence_ref: sessionRef,
-	});
-}
-
-/** Attach Layer 2 ADD-only episodic event extraction on normal session_shutdown. */
-export function attachMemoryEventModule(
-	pi: ExtensionAPI,
-	runtime: AssistantRuntime,
-	options: AttachMemoryEventOptions = {},
-): EventStore {
-	const store = new EventStore(runtime.workspace.eventsDir);
-
-	pi.on("session_shutdown", async (_event, ctx) => {
-		if (options.isAbnormalShutdown?.()) {
-			return;
-		}
-		const sessionId = ctx.sessionManager.getSessionId();
-		if (options.isMemoryEnabled && !options.isMemoryEnabled(sessionId)) {
-			return;
-		}
-		const entries = ctx.sessionManager.getBranch();
-		if (entries.length === 0) return;
-
-		const draft = extractSessionEventDraft({
-			sessionId,
-			sessionFile: ctx.sessionManager.getSessionFile(),
-			entries,
-			todos: options.getTodos?.(),
-			eventId: store.nextEventId(),
-		});
-		if (!draft) return;
-
-		// Redact any accidental secrets from auto-extracted session summaries before appending.
-		const sanitized = redactSecretsInValue(draft).value;
-		const { event, filePath } = store.append(sanitized);
-		await options.onEventAppended?.(event, filePath);
-	});
-
-	return store;
-}
-
-function formatDatePrefix(timestamp: string): string {
-	const match = timestamp.match(/^(\d{4}-\d{2}-\d{2})/);
-	if (match) return match[1];
-	const date = new Date(timestamp);
-	if (Number.isNaN(date.getTime())) return "1970-01-01";
-	return date.toISOString().slice(0, 10);
-}
-
-function formatMonthKey(timestamp: string): string {
-	return formatDatePrefix(timestamp).slice(0, 7);
-}
-
-function formatCompactYmd(date: Date): string {
-	const pad = (n: number) => String(n).padStart(2, "0");
-	return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
-}
-
-function extractMessageText(content: string | ReadonlyArray<{ type: string; text?: string }>): string {
-	if (typeof content === "string") return content;
-	const parts: string[] = [];
-	for (const block of content) {
-		if (block.type === "text" && typeof block.text === "string") {
-			parts.push(block.text);
-		}
-	}
-	return parts.join("\n");
-}
-
-function requireNonEmptyString(value: unknown, field: string): string {
-	if (typeof value !== "string" || value.trim().length === 0) {
-		throw new EventValidationError(`${field} must be a non-empty string.`);
-	}
-	return value.trim();
-}
-
-function requireStringArray(value: unknown, field: string): string[] {
-	if (!Array.isArray(value)) {
-		throw new EventValidationError(`${field} must be an array of strings.`);
-	}
-	const out: string[] = [];
-	for (let i = 0; i < value.length; i++) {
-		if (typeof value[i] !== "string") {
-			throw new EventValidationError(`${field}[${i}] must be a string.`);
-		}
-		const trimmed = value[i].trim();
-		if (trimmed.length > 0) out.push(trimmed);
 	}
 	return out;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }

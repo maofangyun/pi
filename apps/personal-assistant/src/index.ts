@@ -1,667 +1,79 @@
-// Public exports for @earendil-works/pi-personal-assistant.
+// Public exports for `@earendil-works/pi-personal-assistant` (Milestones M1-M3 `1A + [1B]` + downstream M4-M9).
 
-export {
-	attachSessionAsyncModule,
-	createInterruptToolResult,
-	ensureValidToolCallPairing,
-	formatQueuedEventsBatch,
-	INTERRUPT_METADATA_ENTRY_TYPE,
-	INTERRUPT_PLACEHOLDER_TEXT,
-	type InFlightToolExecution,
-	type InterruptMetadataRecord,
-	PendingEventQueue,
-	QUEUED_EVENTS_CUSTOM_TYPE,
-	type QueuedUserEvent,
-	type SessionAsyncController,
-} from "./async/session-async.ts";
-export {
-	type AttachTaskRecoveryOptions,
-	attachTaskRecoveryModule,
-	type TaskCheckpointRecord,
-	TaskCheckpointStore,
-	type TaskRecoveryEvaluation,
-} from "./async/task-recovery.ts";
-export {
-	type RunHeadlessTaskOptions,
-	runHeadlessTask,
-} from "./cli.ts";
-export {
-	buildPiLaunchArgs,
-	executeHeadlessWithRunner,
-	type HeadlessRunResult,
-	mapTaskRunStatusToExitCode,
-	type ParsedAssistantCli,
-	type ParsedRunSubcommandOptions,
-	parseAssistantCliArgs,
-	parseRunSubcommandArgs,
-} from "./cli-args.ts";
-export {
-	attachCostCommand,
-	CostBudgetLedger,
-	type CostChannel,
-	type CostLedgerEntry,
-	type CostSummaryBreakdown,
-	formatCostReport,
-	type LongTermBudgetStatus,
-} from "./commands/cost.ts";
-export { attachCredentialsCommand } from "./commands/credentials.ts";
-export {
-	attachDoctorCommand,
-	type DoctorCheckItem,
-	type DoctorReport,
-	type DoctorStatus,
-	formatDoctorReport,
-	isWorkspaceInitialized,
-	type RunDoctorOptions,
-	runDoctorChecks,
-} from "./commands/doctor.ts";
-export {
-	type ArtifactActivationStats,
-	attachEvolveModule,
-	computeArtifactActivationStats,
-	type EvolveRegressionGateResult,
-	type EvolveRunResult,
-	type RunEvolveWorkflowOptions,
-	runEvolveWorkflow,
-} from "./commands/evolve.ts";
-export {
-	attachFeedbackCommand,
-	type ExportedPrefixBoundaryDraft,
-	exportFeedbackAsPrefixCase,
-	type FeedbackErrorCategory,
-	type FeedbackRecord,
-	FeedbackStore,
-	type FeedbackTrajectoryItem,
-	inferFeedbackCategory,
-} from "./commands/feedback.ts";
-export {
-	attachMemoryCommand,
-	type MemoryControlState,
-	MemoryControlStore,
-} from "./commands/memory.ts";
-export {
-	attachMigrateCommand,
-	type MigrationItemResult,
-	type MigrationReport,
-	migrateWorkspaceData,
-} from "./commands/migrate.ts";
-export {
-	attachPromoteSkillCommand,
-	buildPromoteSkillDraft,
-	normalizeSkillName,
-	type PromoteSkillDraft,
-	type PromoteSkillInput,
-	writeApprovedSkillDraft,
-} from "./commands/promote-skill.ts";
-export {
-	type AttachRewindOptions,
-	attachRewindCommand,
-	buildRewindPlan,
-	executeRewindPlan,
-	type RewindBranchRecord,
-	type RewindExecutionResult,
-	type RewindPlan,
-} from "./commands/rewind.ts";
-export {
-	archiveSessionRecord,
-	attachSessionCommand,
-	deleteSessionRecord,
-	exportSessionRecord,
-	listSessionRecords,
-	loadSessionMetaIndex,
-	renameSessionRecord,
-	type SessionDeleteResult,
-	type SessionExportResult,
-	type SessionMetaEntry,
-	type SessionMetaIndex,
-	type SessionSummaryRecord,
-	saveSessionMetaIndex,
-	searchSessionRecords,
-} from "./commands/session.ts";
-export {
-	attachSetupCommand,
-	runSetupImport,
-	type SetupImportOptions,
-	type SetupImportReport,
-	type SetupPreflightScan,
-	scanSetupPreflight,
-} from "./commands/setup.ts";
-export {
-	type AssistantConfig,
-	AssistantConfigError,
-	type AuxiliaryModelConfig,
-	type AuxiliaryTaskKind,
-	assertConfigHasNoPlaintextKeys,
-	type BudgetConfig,
-	type CloudBoundaryConfig,
-	DEFAULT_BUDGET_CONFIG,
-	DEFAULT_CLOUD_BOUNDARY_CONFIG,
-	DEFAULT_EGRESS_POLICY_CONFIG,
-	DEFAULT_FEATURE_FLAGS,
-	DEFAULT_MAIN_MODEL_CONFIG,
-	DEFAULT_MEDIA_LIMITS_CONFIG,
-	DEFAULT_OLLAMA_CONFIG,
-	DEFAULT_RETENTION_CONFIG,
-	DEFAULT_TOOLS_EXPOSURE_CONFIG,
-	type EgressPolicyConfig,
-	type FeatureFlags,
-	type LoadAssistantConfigOptions,
-	loadAssistantConfig,
-	type MainModelConfig,
-	type MediaLimitsConfig,
-	type ModelCatalogEntry,
-	type ModelSamplingConfig,
-	type OllamaConfig,
-	type OptionalApiProviderConfig,
-	type OptionalSearchConfig,
-	type RetentionConfig,
-	type ToolExposureProfile,
-	type ToolsExposureConfig,
-	type UserHookConfigEntry,
-	type WorkspaceConfig,
-} from "./config.ts";
-export {
-	AcceptanceCriteriaStore,
-	type AcceptanceCriterionInput,
-	attachAcceptanceCriteriaModule,
-} from "./context/acceptance-criteria.ts";
-export {
-	type AttachCompactionOptions,
-	assembleFidelityCompactionSummary,
-	attachCompactionModule,
-	buildL3CompactionInstructions,
-	CompactionCircuitBreaker,
-	extractSourceIndex,
-	type FailedCommandRecord,
-	type FidelityCompactionDetails,
-	L1_MAX_BYTES,
-	L1_MAX_LINES,
-	type L1SpillResult,
-	L2_FOLD_MIN_CHARS,
-	L2_KEEP_RECENT_TURNS,
-	type L3SummarizerFn,
-	type L3SummaryRequest,
-	type PinnedAnchor,
-	PinStore,
-	planL2MicroCompactEdits,
-	readRawSessionEntries,
-	type SessionHistoryHit,
-	type SourceIndex,
-	searchSessionEntries,
-	spillLargeToolOutput,
-} from "./context/compaction.ts";
-export {
-	attachProjectContextModule,
-	expandPromptTemplate,
-	type LoadedPromptTemplate,
-	loadProjectAgentsContext,
-	loadWorkspacePromptTemplates,
-} from "./context/project-context.ts";
-export {
-	type AgentStatusInput,
-	attachStatusBarModule,
-	buildAgentStatusBlock,
-	createAgentStatusMessage,
-	isAgentStatusMessage,
-	type KnowledgeGitSummary,
-	readKnowledgeGitSummary,
-	type ToolStatsEntry,
-	ToolStatsTracker,
-} from "./context/status-bar.ts";
-export {
-	type AttachSystemPromptOptions,
-	attachSystemPromptModule,
-	buildAssistantSystemPromptPreamble,
-	compileStaticUserProfile,
-	computePromptPrefixHash,
-	formatPromptSnapshotMarkdown,
-	type PromptSnapshot,
-} from "./context/system-prompt.ts";
-export {
-	attachTodoModule,
-	type TodoItem,
-	type TodoRewriteInputItem,
-	type TodoStatus,
-	TodoStore,
-} from "./context/todo.ts";
-export {
-	type ConversationTokenEstimate,
-	computeUsageRatio,
-	estimateConversationTokens,
-	estimateMessageTokens,
-	estimateTextTokens,
-	L2_COMPACT_THRESHOLD_RATIO,
-	L3_COMPACT_THRESHOLD_RATIO,
-} from "./context/token-estimator.ts";
-export {
-	applyEvolutionProposal,
-	type EvolutionCarrierKind,
-	type EvolutionDiffHunk,
-	type EvolutionProposal,
-	type GenerateProposalsInput,
-	generateEvolutionProposals,
-} from "./evolve/proposer.ts";
-export {
-	attachEvolveSignalDetector,
-	detectEvolveSignals,
-	type EvolveSignalReason,
-	type EvolveSignalReport,
-	type EvolveState,
-	EvolveStateStore,
-	formatEvolveSuggestionLine,
-	type SignalDetectionInput,
-} from "./evolve/signal-detector.ts";
-export {
-	type TrustRootCheckContext,
-	type TrustRootValidationResult,
-	validateEvolutionProposal,
-} from "./evolve/trust-root.ts";
-export {
-	attachUserHooksModule,
-	computeHookScriptSha256,
-	defaultUserHookExecutor,
-	type UserHookExecutionPayload,
-	type UserHookExecutionResult,
-	type UserHookIntegrityStatus,
-	UserHookRunner,
-	type UserHookScriptExecutor,
-	verifyUserHookIntegrity,
-} from "./extensibility/user-hooks.ts";
-export {
-	type AssistantExtensionOptions,
-	type AssistantRuntime,
-	type AttachedAssistantModules,
-	attachAssistantExtension,
-	createPersonalAssistantExtension,
-	formatAssistantStatus,
-	registerDeepSeekCompatIfNeeded,
-} from "./extension.ts";
-export {
-	type AnnotatedMemoryEvent,
-	type AttachMemoryEventOptions,
-	attachMemoryEventModule,
-	buildEventContextPrefix,
-	EventStore,
-	EventValidationError,
-	extractSessionEventDraft,
-	type MemoryEvent,
-	resolveSupersedesMap,
-	type SupersedingInfo,
-	validateMemoryEvent,
-} from "./memory/event-store.ts";
-export {
-	type ProfileCard,
-	type ProfileCardFilter,
-	type ProfileConfidence,
-	type ProfileEvidenceRef,
-	type ProfileStatus,
-	ProfileStore,
-	type ProfileUpdateProposal,
-	ProfileValidationError,
-	validateProfileCard,
-} from "./memory/profile-store.ts";
-export {
-	assertNoPlaintextSecrets,
-	redactSecretsInText,
-	redactSecretsInValue,
-	SecretGuardError,
-	type SecretMatch,
-	type SecretRedactionResult,
-	type SecretScanResult,
-	scanTextForSecrets,
-} from "./memory/secret-guard.ts";
-export {
-	attachRetentionCommand,
-	type CleanupOptions,
-	type CleanupReport,
-	cleanupExpiredRuntimeData,
-} from "./observability/retention.ts";
-export {
-	type AttachTraceOptions,
-	attachTraceModule,
-	computeCacheHitRate,
-	detectActivatedArtifact,
-	formatRunTraceChain,
-	formatTraceSummary,
-	summarizeTraceRecords,
-	type TraceBudgetConfig,
-	type TraceRagQueryStat,
-	TraceStore,
-	type TraceSummary,
-	type TraceToolCallStat,
-	type TraceTurnRecord,
-} from "./observability/trace-store.ts";
-export {
-	buildL1ContextPrefix,
-	type ChunkingOptions,
-	type ChunkSourceType,
-	chunkDocument,
-	chunkMemoryEvent,
-	DEFAULT_ATOMIC_MAX_TOKENS,
-	DEFAULT_MAX_TOKENS,
-	DEFAULT_MIN_FRAGMENT_CHARS,
-	DEFAULT_OVERLAP_RATIO,
-	DEFAULT_TARGET_TOKENS,
-	type DocumentChunk,
-	enrichChunksWithL2Prefix,
-} from "./rag/chunker.ts";
-export {
-	type AttachCitationVerifierOptions,
-	attachCitationVerifierModule,
-	type CitationFailure,
-	type CitationVerificationContext,
-	type CitationVerificationReport,
-	normalizeForQuoteMatch,
-	verifyAnswerCitations,
-} from "./rag/citation-verifier.ts";
-export {
-	buildFtsMatchQuery,
-	cosineSimilarity,
-	HybridIndexStore,
-	type IndexedChunkRecord,
-	type IndexManifest,
-	type ManifestFileEntry,
-	type MetadataFilter,
-	type ScoredChunkHit,
-	type SyncIndexOptions,
-	type SyncIndexResult,
-	tokenizeForFts,
-} from "./rag/index-store.ts";
-export {
-	OllamaClient,
-	type OllamaClientOptions,
-	type OllamaHealthResult,
-	type RagModelClient,
-	type RerankItem,
-} from "./rag/ollama-client.ts";
-export {
-	type MarkdownFrontmatter,
-	normalizeParsedOfficeDocument,
-	normalizeParsedPdf,
-	type OfficeExtractOptions,
-	type ParsedDocument,
-	type ParsedSection,
-	type PdfExtractOptions,
-	parseHtmlClipDocument,
-	parseImageNoteDocument,
-	parseMarkdownDocument,
-	parseOfficeDocument,
-	parsePdfDocument,
-	type RawOfficePayload,
-	type RawPdfPage,
-	type RawPdfPayload,
-	stripRepeatedPageHeadersFooters,
-} from "./rag/parser.ts";
-export {
-	DEFAULT_FINAL_TOP_K,
-	DEFAULT_RECALL_TOP_N,
-	DEFAULT_RRF_K,
-	DEFAULT_RRF_POOL_SIZE,
-	formatRetrievedHits,
-	fuseWithRrf,
-	HybridRetriever,
-	isExactLexicalQuery,
-	mergeAdjacentHits,
-	type RetrievalMode,
-	type RetrievedHit,
-	type RetrieveOptions,
-	type RetrieveResult,
-} from "./rag/retriever.ts";
-export {
-	type AttachedRagModule,
-	type AttachRagOptions,
-	attachRagModule,
-	readKnowledgeIndexOverview,
-} from "./rag/tools.ts";
-export {
-	acquireFileLock,
-	acquireFileLockSync,
-	appendJsonlAtomic,
-	type FileLockHandle,
-	type FileLockInfo,
-	type FileLockOptions,
-	FileLockTimeoutError,
-	getLockFilePath,
-	readLockOwner,
-	withFileLock,
-	withFileLockSync,
-} from "./runtime/file-lock.ts";
-export {
-	attachModelRouterModule,
-	type ModelRouteDecision,
-	ModelRouter,
-	type ModelTaskKind,
-	type TokenCostInput,
-} from "./runtime/model-router.ts";
-export {
-	AbnormalExitTracker,
-	type AttachedResilience,
-	attachResilienceModule,
-	canonicalizeArgs,
-	computeExponentialBackoffMs,
-	computeToolCallFingerprint,
-	DuplicateCallDetector,
-	type DuplicateCallVerdict,
-	executeWithIdempotentRetry,
-	type IdempotentRetryOutcome,
-	type IdempotentRetryParams,
-	isTransientProviderError,
-	type ResilienceOptions,
-	StreamIdleWatchdog,
-} from "./runtime/resilience.ts";
-export {
-	CURRENT_CHUNK_PARAMS_VERSION,
-	CURRENT_SCHEMA_VERSIONS,
-	CURRENT_TOKENIZER_VERSION,
-	checkIndexSignatureCompatibility,
-	checkSchemaVersion,
-	type IndexEmbeddingSignature,
-	type SchemaCheckResult,
-	type SchemaEntityKind,
-	SchemaVersionError,
-} from "./runtime/schema-version.ts";
-export {
-	type AcceptanceCriterion,
-	type AcceptanceCriterionSource,
-	type AcceptanceCriterionStatus,
-	type AcceptanceCriterionVerifyKind,
-	type AttachTaskRunOptions,
-	attachTaskRunModule,
-	generateRunId,
-	isTerminalTaskRunStatus,
-	isValidTaskRunTransition,
-	type TaskRunBudgetUsage,
-	TaskRunManager,
-	type TaskRunRecord,
-	type TaskRunStatus,
-	TaskRunTransitionError,
-	type TaskRunTransitionOptions,
-	TERMINAL_TASK_RUN_STATUSES,
-} from "./runtime/task-run.ts";
-export {
-	type AttachDockerSandboxOptions,
-	attachDockerSandboxTool,
-	buildDockerRunArgs,
-	DEFAULT_SANDBOX_IMAGE,
-	type DockerExecRequest,
-	type DockerExecResult,
-	type DockerHostPathStyle,
-	type DockerProcessRunner,
-	type DockerSandboxConfig,
-	DockerSandboxExecutor,
-	detectDockerHostPathStyle,
-	formatDockerExecResult,
-	mapContainerToHostPath,
-	mapHostToContainerPath,
-	toDockerHostPath,
-} from "./sandbox/docker-executor.ts";
-export {
-	type CredentialCipher,
-	type CredentialFilePayload,
-	type CredentialMetadata,
-	type CredentialSource,
-	CredentialStore,
-	CredentialStoreError,
-	createWindowsDpapiCipher,
-	getDefaultCredentialsFilePath,
-	getPiAuthJsonPath,
-	isSecretLikeRef,
-	maskSecretLikeRef,
-	type ResolvedCredential,
-	readPiAuthJsonApiKey,
-	type StoredCredentialEntry,
-	stripCredentialsFromEnv,
-	validateCredentialRef,
-} from "./secrets/credential-store.ts";
-export {
-	type CloudBoundaryFilterResult,
-	type CloudOutboundChannelInfo,
-	describeCloudOutboundChannels,
-	filterHitsForCloudDelivery,
-	isCloudDeniedDocument,
-} from "./security/cloud-boundary.ts";
-export {
-	type AttachEgressGuardOptions,
-	attachEgressGuard,
-	computeShannonEntropy,
-	type EgressAuditEvent,
-	type EgressEvaluationInput,
-	type EgressEvaluationResult,
-	EgressGuard,
-	extractNgramHashes,
-	matchDomainPattern,
-} from "./security/egress-guard.ts";
-export {
-	analyzeHostBashCommand,
-	checkHostCommandPathBoundaries,
-	detectGitBashPath,
-	type GitBashProbeResult,
-	type HostCommandAnalysis,
-	msysToWindowsPath,
-	windowsToMsysPath,
-} from "./security/host-exec-policy.ts";
-export {
-	attachPathGuard,
-	checkFileToolAccess,
-	classifyPath,
-	createPathBoundaryPolicy,
-	extractToolTargetPath,
-	isPathWithin,
-	type PathAccessDecision,
-	type PathBoundaryPolicy,
-	type PathZone,
-} from "./security/path-guard.ts";
-export {
-	attachRollbackGuard,
-	type BackupSnapshotRecord,
-	formatVerificationFeedback,
-	type PostWriteVerificationResult,
-	RollbackBackupStore,
-	type RollbackGuardOptions,
-	type RollbackResult,
-	SideEffectIdempotencyLedger,
-	type SideEffectIdempotencyRecord,
-	type VerificationIssue,
-	verifyMarkdownFile,
-	verifyWrittenFile,
-} from "./security/rollback-guard.ts";
-export {
-	type AttachSidecarOptions,
-	analyzeCommandSemantics,
-	attachSidecarSecurityGuard,
-	buildSidecarPayload,
-	type CommandSemanticAnalysis,
-	createOllamaSidecarReviewer,
-	SidecarCircuitBreaker,
-	type SidecarReviewerFn,
-	type SidecarReviewPayload,
-	type SidecarReviewResult,
-} from "./security/sidecar.ts";
-export {
-	type ApprovalDecision,
-	type ApprovalRequest,
-	type ApprovalTicket,
-	type ApprovalTicketBinding,
-	type ApprovalTicketVerification,
-	type AttachHitlOptions,
-	attachHitlTools,
-	computeActionArgsHash,
-	DEFAULT_APPROVAL_POLICY_VERSION,
-	type HitlAuditKind,
-	type HitlAuditRecord,
-	HitlAuditStore,
-} from "./tools/hitl.ts";
-export {
-	attachHostOpsTools,
-	executeClipboardRead,
-	executeClipboardWrite,
-	executeHostGit,
-	executeOpenWithDefaultApp,
-	type HostCommandExecutionResult,
-	type HostCommandRunner,
-	type HostOpsOptions,
-	validateHostGitArgs,
-} from "./tools/host-ops.ts";
-export {
-	attachHtmlReportTool,
-	generateInteractiveHtmlReport,
-	type HtmlReportChart,
-	type HtmlReportKpi,
-	type HtmlReportSpec,
-	type HtmlReportTable,
-	type HtmlReportValidationResult,
-	validateInteractiveHtmlReport,
-} from "./tools/html-report.ts";
-export {
-	type AttachMcpProxyOptions,
-	attachMcpProxyTools,
-	LazyMcpProxy,
-	type McpPermissionView,
-	type McpRegistryManifest,
-	type McpServerConnector,
-	type McpServerManifestEntry,
-	type McpToolSchemaSummary,
-	validateMcpSupplyChainGate,
-} from "./tools/mcp-proxy.ts";
-export {
-	type AttachMonitorShellOptions,
-	attachMonitorShellTool,
-	type BackgroundJobHandle,
-	type BackgroundJobSpawner,
-	BackgroundShellMonitor,
-	type MonitorJobState,
-	type MonitorJobStatus,
-	type MonitorWakeupEvent,
-} from "./tools/monitor-shell.ts";
-export {
-	attachToolGovernanceModule,
-	BUILTIN_ASSISTANT_TOOL_METADATA,
-	computeExposedTools,
-	type GovernedToolEntry,
-	TOOL_PROFILE_SETS,
-	ToolGovernanceError,
-	type ToolGovernanceMetadata,
-	ToolGovernanceRegistry,
-	type ToolHealthStatus,
-	type ToolHealthSummary,
-	type ToolRiskLevel,
-	validateToolMetadata,
-} from "./tools/registry-governance.ts";
-export {
-	type AnalyzeVisualInput,
-	attachVisualTool,
-	executeAnalyzeVisual,
-	type MediaLimitCheckResult,
-	type VisualToolOptions,
-	validateVisualMediaInput,
-} from "./tools/visual.ts";
-export {
-	attachWebTools,
-	executeFetchUrl,
-	executeWebSearch,
-	htmlToMarkdown,
-	type WebSearchResultItem,
-	type WebToolsOptions,
-	wrapExternalContent,
-} from "./tools/web.ts";
-export { type InitWorkspaceResult, initWorkspace, resolveWorkspacePaths, type WorkspacePaths } from "./workspace.ts";
+export * from "./async/session-async.ts";
+export * from "./async/task-recovery.ts";
+export { type RunHeadlessTaskOptions, runHeadlessTask } from "./cli.ts";
+export * from "./cli-args.ts";
+export * from "./commands/cost.ts";
+export * from "./commands/credentials.ts";
+export * from "./commands/doctor.ts";
+export * from "./commands/evolve.ts";
+export * from "./commands/feedback.ts";
+export * from "./commands/memory.ts";
+export * from "./commands/migrate.ts";
+export * from "./commands/promote-skill.ts";
+export * from "./commands/session.ts";
+export * from "./commands/setup.ts";
+export * from "./commands/undo-edit.ts";
+export * from "./config.ts";
+export * from "./context/compaction.ts";
+export * from "./context/file-state-tracker.ts";
+export * from "./context/input-pipeline.ts";
+export * from "./context/project-context.ts";
+export * from "./context/source-index.ts";
+export * from "./context/status-bar.ts";
+export * from "./context/system-prompt.ts";
+export * from "./context/todo.ts";
+export * from "./context/token-estimator.ts";
+export * from "./errors.ts";
+export * from "./evolve/proposer.ts";
+export * from "./evolve/signal-detector.ts";
+export * from "./evolve/trust-root.ts";
+export * from "./extensibility/user-hooks.ts";
+export * from "./extension.ts";
+export * from "./intent/index.ts";
+export * from "./memory/candidate-pool.ts";
+export * from "./memory/event-store.ts";
+export * from "./memory/m2-distill.ts";
+export * from "./memory/memory-index-db.ts";
+export * from "./memory/profile-extractor.ts";
+export * from "./memory/profile-merger.ts";
+export * from "./memory/profile-revoke.ts";
+export * from "./memory/profile-store.ts";
+export * from "./observability/retention.ts";
+export * from "./observability/trace-store.ts";
+export * from "./rag/chunker.ts";
+export * from "./rag/citation-verifier.ts";
+export * from "./rag/knowledge-db.ts";
+export * from "./rag/ocr-cache.ts";
+export * from "./rag/parser.ts";
+export * from "./rag/retriever.ts";
+export * from "./rag/sqlite-vec-engine.ts";
+export * from "./rag/tools.ts";
+export * from "./runtime/file-lock.ts";
+export * from "./runtime/model-router.ts";
+export * from "./runtime/ollama-client.ts";
+export * from "./runtime/path-utils.ts";
+export * from "./runtime/resilience.ts";
+export * from "./runtime/schema-version.ts";
+export * from "./runtime/state-db.ts";
+export * from "./runtime/task-run.ts";
+export * from "./runtime/ulid.ts";
+export * from "./runtime/writer-lock.ts";
+export * from "./sandbox/docker-executor.ts";
+export * from "./secrets/credential-store.ts";
+export * from "./security/egress-guard.ts";
+export * from "./security/host-exec-policy.ts";
+export * from "./security/path-guard.ts";
+export * from "./security/rollback-guard.ts";
+export * from "./security/sidecar.ts";
+export * from "./tools/hitl.ts";
+export * from "./tools/host-ops.ts";
+export * from "./tools/html-report.ts";
+export * from "./tools/mcp-proxy.ts";
+export * from "./tools/monitor-shell.ts";
+export * from "./tools/note-changeset.ts";
+export * from "./tools/registry-governance.ts";
+export * from "./tools/visual.ts";
+export * from "./tools/web.ts";
+export * from "./workspace.ts";

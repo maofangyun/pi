@@ -333,7 +333,7 @@ export function attachSidecarSecurityGuard(
 		}
 
 		// 2. Layer 4 context-isolated Ollama Sidecar review with strict Fail-Closed error handling (SEC-010, TLS-008).
-		if (runtime.config.features.sidecar && isShellTool) {
+		if (runtime.config.flags.sidecar && isShellTool) {
 			if (breaker.isTripped()) {
 				return {
 					block: true,

@@ -17,6 +17,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { formatDoctorReport, runDoctorChecks } from "../src/commands/doctor.ts";
+import { SharedOllamaClient } from "../src/runtime/ollama-client.ts";
 import { attachPromoteSkillCommand, buildPromoteSkillDraft } from "../src/commands/promote-skill.ts";
 import { loadAssistantConfig } from "../src/config.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
@@ -66,6 +67,7 @@ function createTestRuntime(overrides?: Record<string, string>): AssistantRuntime
 			...overrides,
 		},
 	});
+	config.flags.dockerSandbox = true;
 	const { paths } = initWorkspace(config.workspace);
 	return { config, workspace: paths };
 }
@@ -459,45 +461,41 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 			filePath: join(runtime.workspace.root, "empty-creds.dat"),
 			cipher: { encrypt: (s) => s, decrypt: (s) => s },
 		});
+		const downOllama = new SharedOllamaClient(runtime.config.models.ollama, {
+			transport: async () => {
+				throw new Error("ECONNREFUSED");
+			},
+		});
+		const upOllama = new SharedOllamaClient(runtime.config.models.ollama, {
+			transport: async () => ({
+				status: 200,
+				body: JSON.stringify({
+					models: [{ name: "qwen3-4b:latest" }, { name: "bge-m3:latest" }],
+				}),
+			}),
+		});
+
 		const failingReport = await runDoctorChecks(runtime, {
 			env: {},
 			credentialStore: emptyCreds,
 			authJsonPath: join(runtime.workspace.root, "no-auth.json"),
-			ollamaClient: {
-				embed: async () => [],
-				rerank: async () => [],
-				healthCheck: async () => ({
-					reachable: false,
-					baseUrl: "http://127.0.0.1:11434",
-					installedModels: [],
-					missingModels: ["bge-m3"],
-					error: "ECONNREFUSED",
-				}),
-			},
+			ollamaClient: downOllama,
 			dockerProbe: () => ({ daemonRunning: false, imageExists: false, error: "Docker Desktop stopped" }),
 		});
 
 		expect(failingReport.overallOk).toBe(false);
 		expect(failingReport.items.find((i) => i.id === "deepseek")?.status).toBe("fail");
 		expect(failingReport.items.find((i) => i.id === "ollama")?.status).toBe("fail");
-		expect(failingReport.items.find((i) => i.id === "docker")?.status).toBe("fail");
+		expect(failingReport.items.find((i) => i.id === "docker_sandbox")?.status).toBe("fail");
 		expect(failingReport.items.find((i) => i.id === "vision")?.status).toBe("unconfigured");
 		expect(formatDoctorReport(failingReport)).toContain("[FAIL]");
 		expect(formatDoctorReport(failingReport)).toContain("[OPT]");
 
 		// All-green case (optional providers unconfigured still yields overallOk=true).
 		const healthyReport = await runDoctorChecks(runtime, {
-			env: { DEEPSEEK_API_KEY: "ds-live-test" },
-			ollamaClient: {
-				embed: async () => [],
-				rerank: async () => [],
-				healthCheck: async () => ({
-					reachable: true,
-					baseUrl: "http://127.0.0.1:11434",
-					installedModels: ["bge-m3", "bge-reranker-v2-m3", "qwen2.5:3b"],
-					missingModels: [],
-				}),
-			},
+			env: { DEEPSEEK_API_KEY: "ds-live-test", OLLAMA_MAX_LOADED_MODELS: "2" },
+			authJsonPath: join(runtime.workspace.root, "no-auth.json"),
+			ollamaClient: upOllama,
 			dockerProbe: () => ({ daemonRunning: true, imageExists: true }),
 		});
 		expect(healthyReport.overallOk).toBe(true);
@@ -536,15 +534,16 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 		expect(readFileSync(draft.targetScriptPath, "utf8")).toContain('print("cleaned")');
 	});
 
-	it("blocks plaintext secrets in HTML reports, checks tool health in /doctor, and prevents duplicate retries", async () => {
+	it("blocks external CDN scripts in HTML reports, checks tool health in /doctor, and prevents duplicate retries", async () => {
 		const runtime = createTestRuntime();
-		const leakyHtml = generateInteractiveHtmlReport({
-			title: "含密钥泄露报告",
-			methodologyNotes: ["使用的密钥为 sk-live1234567890abcdef1234"],
+		const baseHtml = generateInteractiveHtmlReport({
+			title: "离线校验报告",
+			methodologyNotes: ["所有脚本必须离线内联"],
 		});
-		const validation = validateInteractiveHtmlReport(leakyHtml);
+		const cdnHtml = baseHtml.replace("</body>", '<script src="https://cdn.example.com/chart.js"></script></body>');
+		const validation = validateInteractiveHtmlReport(cdnHtml);
 		expect(validation.ok).toBe(false);
-		expect(validation.errors.some((e) => e.includes("SEC-008"))).toBe(true);
+		expect(validation.errors.some((e) => e.includes("外部 CDN"))).toBe(true);
 
 		// /doctor reports unhealthy tools from ToolGovernanceRegistry.
 		const gov = new ToolGovernanceRegistry();
@@ -552,18 +551,18 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 		gov.recordExecution("web_search", false, "503");
 		gov.recordExecution("web_search", false, "503");
 		gov.recordExecution("web_search", false, "503");
-		const docReport = await runDoctorChecks(runtime, {
-			env: { DEEPSEEK_API_KEY: "ds-live" },
-			ollamaClient: {
-				embed: async () => [],
-				rerank: async () => [],
-				healthCheck: async () => ({
-					reachable: true,
-					baseUrl: "http://127.0.0.1:11434",
-					installedModels: ["bge-m3", "bge-reranker-v2-m3", "qwen2.5:3b"],
-					missingModels: [],
+		const upOllama = new SharedOllamaClient(runtime.config.models.ollama, {
+			transport: async () => ({
+				status: 200,
+				body: JSON.stringify({
+					models: [{ name: "qwen3-4b:latest" }, { name: "bge-m3:latest" }],
 				}),
-			},
+			}),
+		});
+		const docReport = await runDoctorChecks(runtime, {
+			env: { DEEPSEEK_API_KEY: "ds-live", OLLAMA_MAX_LOADED_MODELS: "2" },
+			authJsonPath: join(runtime.workspace.root, "no-auth.json"),
+			ollamaClient: upOllama,
 			dockerProbe: () => ({ daemonRunning: true, imageExists: true }),
 			toolGovernance: gov,
 		});

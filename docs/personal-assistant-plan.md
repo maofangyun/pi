@@ -2,39 +2,58 @@
 
 ## 概述与架构基线
 
-基于已定稿的 [personal-assistant-spec.md](./personal-assistant-spec.md)，将《AI Agents in Depth》第 1 至 10 章的需求拆解为可按里程碑独立实现、独立验收的开发计划。
+基于已定稿的 [personal-assistant-spec.md](./personal-assistant-spec.md)（其中第 0–3 章已完成逐章细化定稿，并与 [personal-assistant-architecture.md](./personal-assistant-architecture.md)、[personal-assistant-data-model.md](./personal-assistant-data-model.md) 对齐），将《AI Agents in Depth》第 1 至 10 章的需求拆解为可按里程碑独立实现、独立验收的开发计划。
+
+> [!NOTE]
+> - **分期口径**：原一期（MVP）拆分为 **`1A`（核心可用闭环）**、**`1B`（体验增强）**、**`1C`（加固与进化）** 三个渐进阶段，外加 **二期（扩展演进）**。本文档保留按章划分的 M1–M10 里程碑骨架，并在 M1–M3 中以未标前缀（`1A`）、`[1B]`、`[1C]` 明确标注落地阶段；M4–M9 已同步修正受第 0–3 章变更影响的跨章引用，其余细节待第 4–10 章逐章详审后再细化分期。
+> - **存量原型对齐说明**：仓库 `apps/personal-assistant/` 中已有的早期原型文件将按本计划重构；第 0–3 章已取消或迁移的旧模块（如 `src/context/acceptance-criteria.ts`、`src/memory/secret-guard.ts`、`src/security/cloud-boundary.ts`、`src/rag/ollama-client.ts`、`src/commands/rewind.ts`）需在对应里程碑改造时清理移除。
+
+### 一期分阶段交付总览（第 0–3 章已定稿范围）
+
+| 阶段 | 第 1–3 章覆盖核心范围 |
+|---|---|
+| **`1A`（核心可用闭环）** | 场景 A（本地 MD/TXT/纯文本 PDF 整理，本机 `python3`+`pymupdf` 显式依赖与无解析器/加密/扫描/混合 PDF 分级处理）与场景 B（本地数据处理，含无 Docker 宿主受控降级及联网风险告知）；双目录工作模型（`assistant-workspace` 与 `cwd`、Deny-list 绝对优先、统一 Windows 路径规范化与 `project_key = null`、平铺会话重定向 `evidence/sessions/` + `/sessions`）；精简 `TaskRun` 状态机（`todo` 合并验收条件与 `verify_cmd`、`parentRunId` 继承 `taskId`、`superseded` 收口、`request_human_input` 确定性提问判定、审批暂停 `max_duration` 计时、1A 单次运行预算护栏、PID+启动时间孤儿收敛、标准 `endReason`）；TypeBox 分层配置（损坏放行 `/doctor`/`/setup`、工作区禁覆安全根与云端 `baseUrl`、Hot-Reload / Session-Locked 分层）与 28 项标准错误码 `AssistantErrorCode`；1A 公共 `ollama-client.ts`（`qwen3-4b` + `bge-m3`、`OLLAMA_MAX_LOADED_MODELS >= 2`、4 级调度器、本地直连绕代理、`reason === "quit"` 卸载显存）；静态前缀 $\le 6,000$ Tokens、`noContextFiles: true` 接管 `AGENTS.md`（直查 `ProjectTrustStore.get(cwd) === true`）、5 级指令冲突优先级、四步入口流水线（`input` 搬运图片/剪贴板临时图 + 超长粘贴两级保护、`before_agent_start` 冻结 `display: false` `<agent_status>` $\le 500$ Tokens 含 P3→P1 裁剪、`context` 折叠、`tool_result` 图片守卫）、DeepSeek `reasoning_content` 三项实测、`activeSkills[]` 分支持久化与 `/skills`、首批两项 Skills；1A 解耦文件撤销（`state/backups/` $> 20\text{MB}$ 升层 3、按文件单步 `/undo-edit` 与独立 `redo` 槽、`FileStateTracker` 持久化防盲改）；C1 写时落盘（仅豁免 `read`、防 `artifacts/` 套娃）、`SourceIndex` 采集、CJK 估算器、`search_session_history` 与原生 `usage`+overflow 自动 compaction 兜底；四区目录与 `state/writer.lock` 单写锁（被动接管）+ `state.sqlite` WAL；M1 核心用户画像（6 槽 YAML + 损坏降级 + 乐观并发 + 1A 分批抽取 + `profile_revoke` + 30 天候选池 Top-10 粗筛 + `/memory undo` 单条 `mutation_id` 逆向恢复）、M2 情景记忆（Append-Only JSONL + 文件序 Reducer + 双池冻结 `Memory TOC` + 12K 分片边界蒸馏 + `distill_jobs` 死信与 429 独立退避 + `active_sessions` 租约）、程序记忆 `experience/` 全阶段整篇入库与全程强审；单库 `index/knowledge.sqlite`（`FTS5` 去停用词 `OR`+`bm25()` + `sqlite-vec` + 云端 Rerank 3s 回退 + 写后单文件即时 FTS5 并清旧向量 + `source_doc` 同源席位限流 + `_index.md` 标记区维护）；`notes/` 单轮新建 $\le 3$ 免审与 `apply_note_changeset`（`base_sha256` TOCTOU + 失败回滚）；`PA-CTX-05` 锚点后置校验（仅 TUI+Trace/审计）；DPAPI 批量加密凭证与全量 provider 环境变量剥离（`PA-SEC-08`）；分级 `/setup` 与 `/doctor` 一键体检。 |
+| **`[1B]`（体验增强）** | `intent-router`（`src/intent/`，单次 `qwen3-4b` 推理、去隐私与黏性状态、收窄 `fast_path` 仅审模板/Skill 参数、首尾 500 字截断、客户端 $\le 1,750$ Token 预算、1200ms/1500ms 屏障、逻辑 `OR` 合并 `untrustedExternalInput`、按 `entry_id` 防 M1 复扫）；仿 Claude Code 的 TUI 当前分支纯键盘历史轮次选择列表（解耦对话回退）；C2 任务感知结构化摘要（DeepSeek 非思考模式、`turn_end`/`agent_before_settle` 同步返回 `CompactionEntryDraft`、`maxSoftTokens = 60_000` 双门限、`isSplitTurn` 两级切分、无收益 $< 15\%$ 冷却防抖、`/pin` 20% 硬帽、`SourceIndex` 展示 $\le 800$ Tokens、2 次熔断与 90% 硬窗兜底）；扫描件/混合 PDF 缺失页云端 OCR（$> 10$ 页成本闸门 + `evidence/parsed_cache/` 按 `sha256` 持久缓存）与 `evidence/raw_docs/` 下 DOCX/PPTX/HTML/EPUB/图片入库。 |
+| **`[1C]`（加固与进化）** | 自定义用户钩子（`PA-CTX-06`，区分个人全局与外部仓库 `/trust` + `hook_script_hashes` 复核）；`/migrate` 数据格式迁移（`PA-NFR-03`）；多实例后台心跳主从自动接管（`PA-NFR-02`）；第 7–9 章评估体系、长期日/月预算与 `/cost`、`/evolve` 与 Headless 模式。 |
+| **`[二期]`（扩展演进）** | 场景 C 远程渠道与语义动作配额 `ActionBudget`（`PA-RUN-06`）；场景 D 网页自动化；单用户 `unclassified_facts` 聚类建议自定义槽位；多 Agent 协作与 Curator 修剪。 |
+
+### `pi` 仓库核心复用基线
 
 经对当前 `pi` 仓库的调研，核心复用基线如下：
-- **主模型协议**：[`openai-completions.ts`](../packages/ai/src/api/openai-completions.ts) 与 [`deepseek.ts`](../packages/ai/src/providers/deepseek.ts) 已原生支持 DeepSeek `thinkingFormat: "deepseek"` 与 `reasoning_content` 回传。
-- **扩展钩子面**：[`packages/coding-agent/src/core/extensions/types.ts`](../packages/coding-agent/src/core/extensions/types.ts) 已暴露 `before_agent_start`、`context`、`session_before_compact`、`tool_call`、`tool_result`、`turn_end`、`agent_end`、`session_shutdown`、`pi.registerTool`（可覆盖内置工具）、`pi.registerCommand`、`ctx.ui.setWidget` 与 `ctx.ui.select`。
-- **公开导出复用清单（[`packages/coding-agent/src/index.ts`](../packages/coding-agent/src/index.ts)）**：原生内置 `/thinking`、`/model`、`/session`、`/name`、`/export`、`/trust`、`/mcp`、`/tree`、`/fork`、`/clone`、`/resume`；导出 `ModelRegistry`、`AuthStorageBackend`/`ModelRuntimeAuthOverrides`、`withFileMutationQueue`（配仓库已有 `proper-lockfile`）、`ReadonlyFooterDataProvider`、`ProjectTrustStore`、`truncateHead`/`truncateTail`/`formatSize`、`createBashToolDefinition(BashOperations)`、`createMcpExtension`、`createToolSearchExtension`、`parseFrontmatter`/`stripFrontmatter`、`copyToClipboard`、`detectSupportedImageMimeTypeFromFile`/`resizeImage`/`convertToPng`、`getShellConfig`、`generateDiffString`/`generateUnifiedPatch`/`renderDiff`、`streamingBehavior: "steer" | "followUp"`、`RetrySettings` 与 `SessionStats` / `cache-stats.ts`。
-- **评估与运行底座**：[`packages/evals`](../packages/evals) 已有 Docker 隔离评估骨架；仓库要求 Node.js `>=22.19.0`，可直接使用内置 `node:sqlite` 与 `Intl.Segmenter`。
+- **主模型协议**：[`openai-completions.ts`](../packages/ai/src/api/openai-completions.ts) 与 [`deepseek.ts`](../packages/ai/src/providers/deepseek.ts) 已原生支持 DeepSeek `thinkingFormat: "deepseek"` 与 `reasoning_content` 回传（1A 实测验证同轮、跨轮与思考/非思考互切 3 项用例）。
+- **扩展钩子面**：[`packages/coding-agent/src/core/extensions/types.ts`](../packages/coding-agent/src/core/extensions/types.ts) 已暴露 `input`、`before_agent_start`、`context`、`turn_end`、`agent_before_settle`（同步返回 `CompactionEntryDraft`）、`session_before_compact`、`session_start`、`session_tree`、`tool_call`、`tool_result`、`tool_execution_end`、`agent_end`、`session_shutdown`（含 `reason` 分流）、`pi.events`（`EventBus`）、`pi.appendEntry()`、`pi.registerTool`（可覆盖内置工具）、`pi.registerCommand`、`pi.setActiveTools()`、`ctx.switchSession`、`ctx.sessionManager.getBranch()`、`ctx.ui.setStatus`/`setWidget`/`select`/`notify`。
+- **公开导出复用清单（[`packages/coding-agent/src/index.ts`](../packages/coding-agent/src/index.ts)）**：原生内置 `/thinking`、`/model`、`/session`、`/name`、`/export`、`/import`、`/trust`、`/mcp`、`/tree`、`/fork`、`/clone`、`/resume`、`/compact`、`/skill:<name>`；导出 `DefaultResourceLoader`（`noContextFiles: true` / `agentsFilesOverride`）、`compaction.ts`（`isSplitTurn`）、`ModelRegistry`、`AuthStorageBackend`/`ModelRuntimeAuthOverrides`、`withFileMutationQueue`（配仓库已有 `proper-lockfile`）、`ReadonlyFooterDataProvider`、`ProjectTrustStore`、`truncateHead`/`truncateTail`/`formatSize`、`createBashToolDefinition(BashOperations)`、`createMcpExtension`、`createToolSearchExtension`、`parseFrontmatter`/`stripFrontmatter`、`copyToClipboard`、`detectSupportedImageMimeTypeFromFile`/`resizeImage`/`convertToPng`、`getShellConfig`、`generateDiffString`/`generateUnifiedPatch`/`renderDiff`、`streamingBehavior: "steer" | "followUp"`、`RetrySettings` 与 `SessionStats` / `cache-stats.ts`。
+- **评估与运行底座**：[`packages/evals`](../packages/evals) 已有 Docker 隔离评估骨架；仓库要求 Node.js `>=22.19.0`，内置 `Intl.Segmenter("zh-CN", { granularity: "word" })` 与 `node:sqlite`（1A 开工第一项实测核查 `sqlite-vec` 预编译 DLL 加载与元数据预过滤支持度）。
 
-因此采用 **“独立 Workspace 应用 + `pi` 扩展包”** 形态：新增 `apps/personal-assistant/`（纳入根目录 [`package.json`](../package.json) 的 `apps/*` workspace），**严禁修改 `pi` 自身源代码（`packages/*` 全程零改动，纯通过公开 SDK 与 `ExtensionAPI` 复用）**。
+因此采用 **“独立 Workspace 应用 + `pi` 扩展包”** 形态：在 `apps/personal-assistant/`（纳入根目录 [`package.json`](../package.json) 的 `apps/*` workspace）落地全部助理能力，**默认保持 `packages/*` 零侵入**。
 
 ```mermaid
 flowchart TB
-    User["Windows Terminal (pi TUI)"] --> CLI["apps/personal-assistant CLI Launcher"]
-    CLI --> PiCore["pi-coding-agent + pi-agent-core + pi-ai (只读复用)"]
+    User["Windows Terminal (pi TUI 纯文字入口)"] --> CLI["apps/personal-assistant CLI Launcher"]
+    CLI --> PiCore["pi-coding-agent + pi-agent-core + pi-ai (默认零侵入复用)"]
     PiCore <--> Ext["Personal Assistant Extension Bundle"]
 
     subgraph ExtModules["apps/personal-assistant 核心模块"]
-        Ctx["M2: Prompt / StatusBar / TODO / L1-L3 Compaction"]
-        MemRAG["M3: Core User Profile / Events JSONL / Hybrid RAG"]
-        ToolsSec["M4: Web / Visual / HITL / 4-Layer Security & Sidecar"]
-        Sandbox["M5: Docker Sandbox / Resilience / HTML / Doctor"]
-        Async["M6: Session Async Interrupt & Queue / monitor_shell"]
-        EvalEvo["M7-M9: Trace / Feedback / Evals / /evolve"]
+        Ch1["M1 (1A): 分层配置 / 错误码 / 双目录写边界 / 精简 TaskRun / DPAPI / 公共 Ollama 调度"]
+        Ch2["M2 (1A+1B): 静态前缀 / 四步入口流水线 / agent_status / todo+验收 / undo-edit / C1-C2 / 1B intent-router"]
+        Ch3["M3 (1A+1B): M1画像 / M2情景 / 程序记忆 / 单库混合RAG / PA-CTX-05 / Changeset / setup & doctor"]
+        ToolsSec["M4: 工具治理 / 1B 延迟加载与视觉联网 / 四层安全与 Sidecar"]
+        Sandbox["M5: Docker 沙箱 / 故障韧性 / HTML 交付 / doctor 沙箱扩展"]
+        Async["M6 (1B+1C): 会话内异步 / monitor_shell / 检查点恢复 / 1C Headless"]
+        EvalEvo["M7-M9 (1C): Trace / 日月预算 / RAG与画像评估 / Feedback / evolve"]
     end
 
     Ext --- ExtModules
-    PiCore --> DeepSeek["DeepSeek API (主决策)"]
-    ToolsSec --> CloudVLM["云端视觉 API (可选配置)"]
-    MemRAG --> Ollama["本地 Ollama (bge-m3 + Reranker)"]
-    ToolsSec --> OllamaSidecar["本地 Ollama (Sidecar 风控)"]
-    Sandbox --> Docker["Windows Docker Sandbox (断网/只读挂载)"]
-    EvalEvo --> Judge["异源云端模型 (可选配置)"]
-    MemRAG --> WS["用户配置的工作区 (evidence / knowledge[Git] / index)"]
+    PiCore --> DeepSeek["DeepSeek API (主决策思考 + 云端异步非思考)"]
+    Ch3 -.-> CloudRerank["国内第三方云端 Rerank (3s 超时回退 RRF)"]
+    ToolsSec -.-> CloudVLM["1B 云端视觉/OCR & 联网搜索 (可选)"]
+    Ch1 --> Ollama["本地 Ollama 直连绕代理 (qwen3-4b + bge-m3, <=4.5GB 显存)"]
+    Ch3 --> Ollama
+    ToolsSec --> Ollama
+    Sandbox -.-> Docker["Windows Docker 沙箱 (无 Docker 降级宿主受控)"]
+    EvalEvo -.-> Judge["1C 异源云端 Judge (GLM, 可选)"]
+    Ch3 --> WS["主工作区四区 (evidence / knowledge[单Git仓] / state / index)"]
+    Ch1 --> SysCwd["系统区 APPDATA + 外部受控 cwd"]
 ```
 
 ---
@@ -42,288 +61,353 @@ flowchart TB
 ## 已确认约束
 
 > [!IMPORTANT]
-> 1. **零侵入硬约束**：全部代码放在 `apps/personal-assistant/`，**严禁修改 `pi` 仓库原有源代码（`packages/*`）**；所有拦截、状态栏、压缩保真、沙箱路由、自定义工具与命令均通过 `pi` 的 `ExtensionAPI` 与 SDK 实现。
-> 2. **Windows 零原生编译选型**：本地索引采用 Node 22 内置 `node:sqlite`（FTS5 + float32 BLOB 向量）与内置 `Intl.Segmenter("zh-CN", { granularity: "word" })` 中文分词；PDF 解析走 Docker 镜像内 Python `pymupdf`。
-> 3. **外部供应商配置先留空**：云端视觉 API（`analyze_visual`）、异源 Judge（`LLM-as-a-Judge`）与联网搜索后端（`web_search`）均设计为可插拔配置项，默认留空；未配置时工具返回明确配置提示并由 `/doctor` 标出，不硬编码特定厂商。
-> 4. **工作区路径由用户配置**：`workspaceDir`（及可选外部 `notesDir` / `rawPdfsDir`）全部由用户在 `assistant.config.json` 或环境变量显式配置，不做硬编码路径假设。
-> 5. **先查后建、`pi` 优先复用硬约束**：需求说明书中的所有功能点在每个里程碑/模块开发前，**必须先检索 `pi` 仓库（`packages/*` 与内置 `extensions/`）**，核查是否存在对应或相似实现；严格按“直接复用 > 基于 `ExtensionAPI`/公开接口薄包装 > 确认无可用实现后新建”执行，严禁重复造轮子，并在设计/评审中注明已核查的 `pi` 模块路径及新建理由。
+> 1. **零侵入与 `packages/*` 修改人工确认红线**：默认全部代码放在 `apps/personal-assistant/`，保持 `packages/*` 零改动；若确因底层协议缺陷或扩展点缺失必须修改 `packages/*` 源码，**严禁静默修改**，必须先给出最小改动方案、影响面与替代评估，**经人工显式确认后方可改动**并独立记录补丁清单。
+> 2. **1A 运行时前置核查与本机 PDF 选型**：索引统一使用单库 `index/knowledge.sqlite` + `index/memory_index.sqlite`（`FTS5` 存 `Intl.Segmenter("zh-CN")` 预分词影子列 + `sqlite-vec` 预编译 DLL）；**1A 开工第一项**必须在本机 Windows 实测确认 SQLite 驱动（优先 `node:sqlite`，备选 `better-sqlite3`）对 `FTS5` 与 `loadExtension(sqlite-vec)` 的支持、`sqlite-vec` 元数据预过滤能力（不支持则采用 `30 -> 120` 过采样后过滤）以及 `Intl.Segmenter('zh-CN')`（full-icu）可用性。1A 纯文本 PDF 解析显式依赖本机 `python3` + `pymupdf`（缺失不阻塞启动与 MD/TXT，标 `skipped_missing_parser`）；1B 再扩展多格式解析与云端 OCR（`<= 10` 页成本闸门 + `evidence/parsed_cache/`）。
+> 3. **模型拓扑与 8GB 显存约束（外部可选配置留空）**：主决策与异步文本统一走云端 DeepSeek（思考/非思考）；本地 Ollama 仅驻留 `qwen3-4b`（`think: false`、`num_ctx: 2048`）+ `bge-m3`（要求 `OLLAMA_MAX_LOADED_MODELS >= 2`，显存稳控 $\le 4.5\text{GB}$，本地直连强制绕过代理，不部署本地 Reranker 或本地对话模型）；国内第三方云端 Rerank（3s 回退 RRF）、1B 云端视觉/OCR 与联网搜索、1C GLM 异源 Judge 均设计为可插拔配置项，默认留空并由 `/setup`、`/doctor` 透明展示启用状态与数据流向。
+> 4. **双目录工作模型与四区目录**：`workspacePath` 在 `%APPDATA%\pi-assistant\assistant.config.json` 配置（支持 CLI `--workspace <dir>` 临时切换），独占四区目录（`evidence/`、`knowledge/` 单 Git 仓 `main` 分支、`state/`、`index/`）；不再支持外部自定义 `notesDir`/`rawPdfsDir` 目录映射；所有启动目录的会话 JSONL 统一平铺重定向至 `evidence/sessions/`；模型常规写入受硬性 Deny-list 绝对优先约束。
+> 5. **先查后建、`pi` 优先复用硬约束**：需求说明书中的所有功能点在每个里程碑/模块开发前，**必须先检索 `pi` 仓库（`packages/*` 与内置 `extensions/`）**，严格按“直接复用 > 基于 `ExtensionAPI`/公开接口薄包装 > 确认无可用实现后新建”执行，严禁重复造轮子，并注明已核查的 `pi` 模块路径及新建理由。
+> 6. **个人自用安全与隐私边界**：取消 `PA-SEC-04`（所有文本层明文凭证扫描/`[REDACTED]` 脱敏）、强标识 PII 拦截及本地隐私隔离对话模型分流；安全重心聚焦系统自身 API Key 的 Windows DPAPI 加密存储与子进程环境变量全量剥离（`PA-SEC-08`），以及四层执行安全与外联管控。
 
 ---
 
 ## 分章节开发计划（M1–M10）
 
-以下 **M1–M9 为一期开发里程碑**（M8 仅含数据契约校验），**M10 为二期演进里程碑**。每个里程碑均可独立开发、独立测试、独立验收。
+以下 **M1–M9 为一期开发里程碑**（其中 M1–M3 已按第 0–3 章规格细化标注 `1A` / `[1B]` / `[1C]` 阶段；M8 仅含数据契约校验），**M10 为二期演进里程碑**。每个里程碑均可独立开发、独立测试、独立验收。
 
 ---
 
-### Milestone 1（第 1 章）：应用骨架、工作区初始化、任务状态机与 DeepSeek 接入
+### Milestone 1（第 1 章）：应用骨架、双目录与四区工作区、精简状态机、公共 Ollama 调度与配置/凭证契约
 
-**目标**：跑通最小可运行的 `pi-assistant` CLI，建立 `TaskRun` 统一状态机与可消融特性开关、三层目录骨架，并用 DeepSeek 在 `pi` TUI 中完成多会话隔离对话。
+**目标**：完成 1A Windows 运行时环境前置核查，跑通最小可运行的 `pi-assistant` CLI，建立 TypeBox 分层配置、标准错误码契约、双目录写边界与四区工作区（含 `state/writer.lock` 与 `state/state.sqlite`）、精简 `TaskRun` 状态机（含 1A 单次运行预算护栏）、DPAPI 凭证存储与 1A 公共 `ollama-client.ts`（4 级调度器），并用 DeepSeek 在 `pi` TUI 中完成平铺多会话对话。
 
-#### `[NEW]` `apps/personal-assistant/package.json` & `tsconfig.json` & `vitest.config.ts`
+#### `[NEW]` `apps/personal-assistant/package.json` & `tsconfig.json` & `vitest.config.ts`（1A）
 - 定义独立 workspace 包 `@earendil-works/pi-personal-assistant`，依赖本地 workspace 的 `@earendil-works/pi-coding-agent`、`@earendil-works/pi-agent-core`、`@earendil-works/pi-ai`、`@earendil-works/pi-tui`（严格 pinned 版本，遵守根目录 `AGENTS.md` 的 erasable TypeScript 语法规范）。
+- **1A 开工前置环境核查脚本（`scripts/verify-runtime-env.mjs`）**：开工第一项在 Windows 本机实测确认 ① SQLite 驱动（优先 `node:sqlite`，备选 `better-sqlite3`）对 `FTS5` 与 `loadExtension` 加载 `sqlite-vec` 预编译 DLL 的支持；② `sqlite-vec` 对元数据预过滤的支持度（决定 M3 采用原生预过滤或 `30 -> 120` 过采样后过滤）；③ `Intl.Segmenter("zh-CN", { granularity: "word" })`（full-icu）可用性。
 
-#### `[NEW]` `apps/personal-assistant/src/config.ts`
-- 定义配置加载与校验（`assistant.config.json` + 环境变量）：
-  - 工作区路径（`workspaceDir`、`notesDir`、`rawPdfsDir`，均由用户配置）
-  - 模型配置（DeepSeek 主模型、可选云端视觉 API、可选异源 Judge、可选联网搜索后端、Ollama endpoint 与模型名）
-  - 预算与留存配置（最大轮次/时长/工具调用数/费用提醒、**日/月费用上限与提醒比例（`PA-EVAL-02`）**、临时文件留存天数、视觉媒体大小与页数上限）
-  - **核心用户画像配置（`PA-MEM-06`）**：Token 注入上限（1,000–1,500 Tokens）、`temporary` 条目默认 TTL（30 天）、候选池自动清理周期（14 天）、跨会话晋升门槛（`distinct_sessions >= 3` 且跨度 $\ge 2$ 天）、空闲触发超时（15–30 分钟）
-  - **模型参数与路由（`PA-RUN-05`）**：主模型思考强度与采样参数默认值、可选辅助轻量模型（DeepSeek 非思考模式或 Ollama 模型）及其适用任务清单、各模型上下文窗口/最大输出/单价表
-  - **凭证引用（`PA-SEC-08`）**：各 API 只配置 `credentialRef`，加载时检测到明文 Key 直接报错并提示 `/credentials set`
-  - **外联与外发策略（`PA-SEC-06`、`PA-SEC-07`）**：域名白名单/黑名单、出站参数长度上限、`cloud: deny` 目录列表、OCR 通道（`local | cloud`）
-  - **可消融特性开关（预埋第 7 章要求）**：
+#### `[NEW]` `apps/personal-assistant/src/errors.ts`（1A）
+- 定义跨模块统一结构化错误契约 `AssistantError { code: AssistantErrorCode, message: string, retryable: boolean, details?: Record<string, unknown> }`，覆盖全部 28 个标准错误码：`CONFIG_INVALID`、`CREDENTIAL_ERROR`、`MODEL_AUTH_ERROR`、`MODEL_TIMEOUT`、`MODEL_RATE_LIMIT`、`CONTEXT_OVERFLOW`、`OLLAMA_UNAVAILABLE`、`INTENT_DEGRADED`、`BUDGET_EXHAUSTED`、`SECURITY_BLOCKED`、`USER_REJECTED`、`SIDECAR_FAIL_CLOSED`、`SANDBOX_UNAVAILABLE`、`TOOL_DISABLED`、`TOOL_EXECUTION_ERROR`、`FILE_STALE_READ`、`PATH_OUT_OF_BOUNDS`、`ENCODING_ERROR`、`COMPACTION_CIRCUIT_OPEN`、`LOCK_TIMEOUT`、`INDEX_CORRUPTED`、`SCHEMA_VERSION_MISMATCH`、`OCR_PAGE_LIMIT_EXCEEDED`、`GIT_ERROR`、`IO_ERROR`、`NETWORK_PROXY_ERROR`、`SESSION_NOT_FOUND`、`INTERNAL_ERROR`。
+- 提供边界异常归一映射函数（将 `pi` / HTTP / Node / SQLite 底层异常映射为标准错误码，未匹配项落入 `INTERNAL_ERROR` 并保留原始 `cause` 进日志），输出明确恢复指引。
+
+#### `[NEW]` `apps/personal-assistant/src/runtime/path-utils.ts`（1A）
+- **全项目唯一 Windows 路径规范化函数**（供层 1 目录边界、`project_key`、`FileStateTracker`、`file_manifest`、`SourceIndex` 与 `PA-CTX-05` 共享）：对已存在路径以 `fs.realpath.native` 解析软链接/junction/8.3 短名（新建文件解析父目录），剥离扩展长度前缀 `\\?\`（`\\?\UNC\` 转为 `//`），统一转正斜杠 `/`、全小写、去尾斜杠（保留盘符根如 `c:/`）。
+- **`project_key` 与 `project_label` 计算**：位于 Git 仓内取仓库根规范路径；非 Git 具体业务子目录取 `cwd` 规范路径；位于 `assistant-workspace`（及子目录）、盘符根目录，或非 Git 的 `%USERPROFILE%`/`Desktop`/`Downloads`/`Documents` 等通用目录时置 `project_key = null`（不占 `Memory TOC` 项目池）。
+- **双目录写边界与 Deny-list 绝对优先规则**：
+  - **硬性 Deny-list（绝对优先于 `cwd` Allow-list）**：模型常规文件工具永久禁止直写 `%APPDATA%\pi-assistant\`、`<ws>/assistant.config.json`、`evidence/**`（`raw_docs/` 与 `artifacts/` 仅可读）、`state/**`、`index/**`、`knowledge/.git/**`、`knowledge/memory/**`、`knowledge/skills/**`、`knowledge/prompts/**`；
+  - **高危启动目录降级**：盘符根目录、系统目录（`C:\Windows`、`Program Files`）、`%USERPROFILE%`、`%APPDATA%` 或 `assistant-workspace` 本身及祖先目录启动时，不自动授 `cwd` 整子树默认可写，写入一律升层 3 人工授权；
+  - **默认合法写边界**：非高危 `cwd`（走 `/undo-edit` 写前备份与 `FileStateTracker` 保护）+ `knowledge/notes/`（单轮新建 $\le 3$ 免审，已有笔记必经 Diff/Changeset）+ `knowledge/experience/`（新建与修改均强制人审 Diff）；越界统一返回 `PATH_OUT_OF_BOUNDS` 或转层 3。
+
+#### `[NEW]` `apps/personal-assistant/src/config.ts`（1A）
+- **TypeBox 强校验的分层配置**：
+  - 路径与优先级：`内置默认 < 全局配置 (%APPDATA%\pi-assistant\assistant.config.json) < 工作区覆写 (<ws>/assistant.config.json，Git 仓外) < CLI 参数 (--workspace 等) / 会话内运行态覆写`；
+  - **工作区不可覆写红线**：工作区级配置严禁覆写 `workspacePath`（防自指循环）、凭证存储路径、核心安全底线开关与云端模型 `baseUrl`；
+  - **配置损坏故障恢复**：语法或 Schema 校验失败报 `CONFIG_INVALID`（标文件与出错字段/行号），拒绝进入常规对话但**放行 `/doctor` 与 `/setup` 进入安全诊断模式**；
+  - **两层生效分离（保护 Prompt Cache）**：
+    - **即时生效层（Hot-Reload）**：超时、重试、代理（含 `noProxy`）、`/credentials` 变更、云端 Rerank 开关、日志级别、1A 单次运行预算（`max_iterations` 默认 `25`、`max_duration` 默认 `15m`、`cost_or_token_limit` 费用 OR token 任一触顶）/ 1C 日月长期预算、工具停用的 `tool_call` 执行拦截；
+    - **下个会话生效层（Session-Locked）**：System Prompt 风格、静态前缀软上限（默认 `6,000` Tokens）、画像/TOC 注入开关与预算（`1,500` / `400` Tokens）、工具停用的 Schema 移除（下个会话复用 `setActiveTools()`）；在 `session_start` 冻结为只读内存快照，运行中修改仅校验落盘并提示“下个会话生效”；
+  - **核心配置域**：模型配置（DeepSeek 主决策思考/异步非思考、本地 Ollama `qwen3-4b`/`bge-m3` 及 `keep_alive: "30m"` 与微批 `4–8` 条、国内第三方云端 Rerank 3s 超时、1B 云端视觉/OCR 及页数硬限 `10` 页、1B 联网搜索、1C GLM Judge、各模型窗口/最大输出/单价表）、凭证引用（`credentialRef`，检测到明文 Key 立即报 `CONFIG_INVALID`）、记忆与压缩参数（M1 `content <= 80` / `scope <= 30` Tokens、`temporary` TTL 30 天、候选池清理期 30 天、晋升 `distinct_sessions >= 3` 且跨度 $\ge 2$ 天；M2 TOC 8 席/项目池 5 席；1B C2 `maxSoftTokens` 默认 `60_000`）、可消融 `FeatureFlags`：
     ```ts
     export interface FeatureFlags {
       statusBar: boolean;
-      l2MicroCompact: boolean;
+      c1Offload: boolean;
+      c2Compaction: boolean;
       reranker: boolean;
       sidecar: boolean;
       dockerSandbox: boolean;
     }
     ```
 
-#### `[NEW]` `apps/personal-assistant/src/workspace.ts`
-- 幂等初始化三层目录骨架：
-  - `evidence/{sessions,raw_pdfs,artifacts,traces,feedback}`
-  - `knowledge/{memory/profile/archive,memory/events,experience,notes}`（同步初始化 `knowledge/memory/profile/suppressed.yaml`；自动初始化 Git 仓库与 `.gitignore`，确保 `index/` 排除在 Git 外）
-  - `index/`（含可重建的 `memory.sqlite`：`profile_candidates` 表、L2 FTS5/向量与 `distill_jobs` 队列）
+#### `[NEW]` `apps/personal-assistant/src/workspace.ts` & `src/runtime/writer-lock.ts` & `src/runtime/state-db.ts`（1A，`PA-NFR-02`）
+- **`workspace.ts`**：幂等初始化**四区分离目录骨架**：
+  - `evidence/{sessions,raw_docs,parsed_cache,artifacts,traces,feedback}`（Git 仓外，模型仅对 `raw_docs/`、`artifacts/` 只读）；
+  - `knowledge/{memory/profile/archive,memory/events,experience,prompts,skills,notes}`（同步初始化 `suppressed.yaml`、标记区 `notes/_index.md`、单一 Git 仓库 `main` 分支与标准 `knowledge/.gitignore` 排除 `.obsidian/`/`.DS_Store`/`Thumbs.db`/`*.swp`/`~$*`；缺失全局 Git 身份时仅写 `knowledge/.git/config` 局部默认身份 `pi-assistant <assistant@local>`）；
+  - `state/{backups}`（Git 仓外，承载 `writer.lock`、`state.sqlite` 与 `cwd` 写前快照）；
+  - `index/`（Git 仓外纯派生，承载 `knowledge.sqlite` 与 `memory_index.sqlite`，可随时 `rm -rf` 零损失重建）。
+- **`writer-lock.ts`**：
+  - 实现 1A 工作区最小单写锁（`state/writer.lock` 记录 `pid` 与进程创建时间 `startedAt`）及**统一进程存活判定函数**（同时校验 PID 存在且创建时间匹配，防 Windows PID 复用误判，供 `TaskRun` 孤儿收敛与 `active_sessions` 租约共用）；
+  - 仅持锁实例可执行 M1/M2 落盘、队列消费、Git 提交与索引更新；未持锁实例进入**只读记忆模式**（TUI 提示 `Memory: read-only (另一实例持锁)`，异步写入任务入 `state.sqlite` 队列）；
+  - **1A/1B 被动锁接管**：`session_start` 或用户执行显式 `/memory` 写/删/撤销命令前检测原持锁 PID 已退出则自动接管；主实例存活时同步写直接返回 `LOCK_TIMEOUT`（`[1C]` 补后台心跳主从自动接管）；
+  - 仅在 `session_shutdown (reason === "quit")` 或退出信号时释放锁；同时薄包装 `pi` `withFileMutationQueue` + `proper-lockfile` 供 `credentials.dat` 并发写与 JSONL 单行原子追加。
+- **`state-db.ts`**：
+  - 管理 `state/state.sqlite`（强制 **`WAL` 模式 + `busy_timeout = 5000`**），建表对齐 [personal-assistant-data-model.md](./personal-assistant-data-model.md)：`sessions`（含 `project_key`、`archived_at`）、`active_sessions`（`session_id, pid, started_at, updated_at`）、`task_runs`（`TaskRun` 状态/预算/检查点与 `ownerPid`/`ownerStartedAt`）、`profile_candidates`、`profile_mutations`（保留最近 20 条单条 item 逆向快照）、`distill_jobs`（幂等队列与死信）、`distill_watermarks`（M1/M2 独立水位线与已审 `entry_id`）、`runtime_flags`（如持久 `/memory off`）、`idempotency_ledger`（M4 幂等账本）、`hook_script_hashes`（1C 钩子哈希）；
+  - 提供 `PRAGMA integrity_check` 健康校验与损坏备份重建（新建空库并从 `evidence/sessions/` 恢复会话登记与基础水位线，绝不触碰 `knowledge/`）。
 
-#### `[NEW]` `apps/personal-assistant/src/runtime/task-run.ts`
-- 实现 `TaskRun` 实体与统一状态机（`MOD-007`、`PLN-006`）：
-  - 字段：`runId`、`sessionId`、`goal`、`acceptanceCriteria`、`tainted`、`status`、`startedAt`、`endedAt`、`terminationReason`、`planVersion`、`budgetUsage`；
-  - 强制合法状态转换：`queued -> planning -> running -> waiting_for_approval / waiting_for_input -> completed / partially_completed / failed / cancelled / budget_exceeded`；
-  - 禁止非法跳转，且当存在未完成关键步骤或未满足交付条件时拒绝流转为 `completed`，仅允许收敛至 `partially_completed` / `failed`；
-  - **验收条件核对（`PA-RUN-03`）**：转入 `completed` 前逐条检查 `acceptanceCriteria`（`verify: code` 须有对应确定性检查结果），任一未满足或未核对即拒绝并列出未满足项。
+#### `[NEW]` `apps/personal-assistant/src/runtime/task-run.ts`（1A，`PA-RUN-01`、`PA-RUN-03`）
+- **职责分工**：`todo` 回答“每一步做到了哪”，`TaskRun` 回答“这一轮执行为什么停了”；与 `todo` 无关的运行事件（审批、预算、中止、崩溃、错误）只终止当前运行不改写 `todo`。
+- **精简状态机**（取消 `queued`/`planning`/`waiting_for_input`）：
+  - `running ⇄ waiting_for_approval`（TUI 审批不设自动超时，**进入 `waiting_for_approval` 期间必须暂停 `max_duration` 计时**；Headless 模式直接 fail-closed）；
+  - `waiting_for_approval → cancelled`（用户直接中止整次任务，区别于拒绝单个动作）；
+  - `running → completed / partially_completed / failed / cancelled / budget_exceeded`；
+  - 单次工具失败或安全拦截默认回传模型自纠（保持 `running`），仅不可恢复故障或连续安全熔断落 `failed`。
+- **1A 单次运行预算护栏**：进程内强制校验 `max_iterations`（本 `runId` 内 LLM 推理调用轮数，不含瞬态重试，默认 `25`）、`max_duration`（活跃时长，默认 `15m`）与 `cost_or_token_limit`（费用按含 Prompt Cache 折扣真实计费，与 token 上限取 **OR 任一触顶**）；运行中 `steer`/`followUp` 沿用同一 `runId` 不重置预算；C2 同步压缩与后台异步任务按 `jobId`（附 `sourceSessionId?`、`category`）记 Trace，**不计入**前台单次预算。
+- **PID + 启动时间孤儿收敛**：持久化 `ownerPid` 与 `ownerStartedAt`，启动巡检复用 `writer.lock` 进程存活判定，将已退出进程的 `running`/`waiting_for_approval` 孤儿自动收敛为 `failed (endReason: "process_crashed")` 并保留检查点。
+- **严格完成口径、`parentRunId` 续跑继承、`superseded` 收口与标准 `endReason` 字典**：
+  - 取消“关键/非关键步骤”区分，任务链内所有 `todo` 均参与核验；
+  - 上一个 run 结束时任务链仍有未完成或未验证 `todo`（无论上次终态为何，含 `partially_completed`/`budget_exceeded`/`cancelled`/`failed`），经 `parentRunId` 衔接的新 run 自动继承绑定该活跃 `taskId`；
+  - 模型开启全新 `taskId` 或用户显式取消旧任务时，由 Harness 将旧 `taskId` 未完成项确定性置为 `cancelled`（`cancel_reason: "superseded"`、`cancelled_by: "system"`）并解除继承，区别于模型自取消（`cancelled_by: "model"` → `cancelled_todo`）；
+  - 提问终态确定性判定：`asked_user`（无未结 `todo`）与 `awaiting_user_reply`（有未结 `todo`）严格以本轮调用 `request_human_input` 为触发条件；
+  - 统一标准 `endReason` 枚举：
+    - `completed`：`all_done | no_todo | asked_user`
+    - `partially_completed`：`incomplete_todo | cancelled_todo | verify_failed | awaiting_human_verify | awaiting_user_reply | headless_approval_denied`
+    - `failed`：`model_error | tool_error | security_blocked | process_crashed`
+    - `cancelled`：`user_aborted`
+    - `budget_exceeded`：`cost_or_token_limit | max_iterations | max_duration`
 
-#### `[NEW]` `apps/personal-assistant/src/secrets/credential-store.ts` & `src/commands/credentials.ts`
-- 基于 DPAPI 的凭证存储（`PA-SEC-08`）：通过 PowerShell `ConvertTo-SecureString` / `ConvertFrom-SecureString`（底层为 DPAPI `CurrentUser` 作用域，兼容 Windows PowerShell 5.1 与 PowerShell 7）加解密，密文按凭据名存入 `%APPDATA%\pi-assistant\credentials.dat`（不在工作区内，不进 Git，不随账号同步），保持零原生编译；**封装为 `pi` 的 `AuthStorageBackend` 或通过 `ModelRuntimeAuthOverrides` 注入内存 Key，直接对接 `pi` 原生鉴权链路**；
-- 进程启动时一次性解密并缓存在主进程内存，不在每次请求时启动 PowerShell；解密失败（如重装系统或密码被管理员重置）时明确提示用 `/credentials set` 重新录入；
-- 注册 `/credentials set|list|remove`（`list` 不回显值）；Key 只在主进程内存中使用，构造沙箱、Sidecar 与钩子子进程环境时显式剔除。
+#### `[NEW]` `apps/personal-assistant/src/secrets/credential-store.ts` & `src/commands/credentials.ts`（1A，`PA-SEC-08`）
+- 所有云端 API Key（DeepSeek、云端 Rerank、1B 视觉/搜索、1C GLM Judge 等）合并为单一 JSON 映射，使用 Windows 自带 `powershell.exe -NoProfile -NonInteractive` 调用 `[System.Security.Cryptography.ProtectedData]::Protect/Unprotect`（DPAPI `CurrentUser` 作用域，零原生编译），明文/密文统一经 `stdin`/`stdout` 并强制 **UTF-8 / Base64 编码**传输（规避中文 Windows GBK 代码页，严禁出现在命令行参数），落盘至 `%APPDATA%\pi-assistant\credentials.dat`（不在工作区内、不进 Git、不随账号同步）。
+- 进程启动时**单次调用 PowerShell 批量解密**缓存于主进程内存；`/credentials set|remove` 写入时通过 `proper-lockfile` 串行加锁，其他存活实例鉴权前检测 `mtime` 自动重新批量解密刷新缓存；解密失败报 `CREDENTIAL_ERROR` 并给出备份旧密文后经 `/setup` 或 `/credentials set` 重录指引。
+- 封装为 `pi` 的 `AuthStorageBackend` 或通过 `ModelRuntimeAuthOverrides` 动态注入（不写 `pi` 明文 `auth.json`）；注册 `/credentials set|list|remove`（`list` 不回显值，变更属 Hot-Reload 即时生效）。
+- **子进程环境变量全量剥离**：提供统一环境变量清洗函数，按内置已知云端 provider 黑名单（`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GLM_API_KEY`、`ZHIPU_API_KEY`、`RERANK_API_KEY`、`TAVILY_API_KEY` 等）+ 配置涉及自定义键名全量剔除，供沙箱、Sidecar、钩子、Git Bash 与 Python 子进程统一调用。
 
-#### `[NEW]` `apps/personal-assistant/src/runtime/file-lock.ts`
-- 文件锁薄包装（`PA-NFR-02`）：进程内直接复用 `pi` 导出的 `withFileMutationQueue`，跨进程直接复用仓库已依赖的 `proper-lockfile`（不手写基于 `fs.open("wx")` 的锁与心跳）；提供 `withLock(path, fn)` 与 JSONL 单行原子追加；获取超时报错并说明占用实例。
-- 供 M3 记忆与索引（索引单写者）、M4 幂等账本与审批票据、M6 检查点、M7 Trace 与长期预算复用。
+#### `[NEW]` `apps/personal-assistant/src/runtime/ollama-client.ts` & `src/runtime/model-router.ts`（1A，`PA-RUN-05`）
+- **`ollama-client.ts`（1A 公共层，取代旧 `rag/ollama-client.ts` 与 `intent/llm-client.ts`）**：
+  - 封装本地 Ollama HTTP 调用，**对 `127.0.0.1` / `localhost` / `::1` 强制直连、始终绕过本机代理**（代理配置仅作用于外部云端通道并支持 `noProxy`）；
+  - 统一承载 `qwen3-4b`（固定 `think: false`、`num_ctx: 2048`、`temperature: 0`、JSON Schema 结构化输出；客户端强制执行 **$\le 1,750\text{ Token}$ 安全预算**与超长参数首尾截断；Sidecar 硬超时 3000ms、1B `intent-router` 硬超时 1200ms）与 `bge-m3`（`embed`，后台微批默认可配 `4–8` 条/批，落地前按本机 P95 校准）；
+  - 依赖 **`OLLAMA_MAX_LOADED_MODELS >= 2`** 双模型驻留（显存 $\le 4.5\text{GB}$），采用有限长租期（默认 `keep_alive: "30m"`，活跃续租），进程启动后台预热 `qwen3-4b`；**仅进程正常退出（`session_shutdown` `reason === "quit"` 或退出信号）时主动发 `keep_alive: 0` 立即释放显存**（切会话 `/new`/`/resume`/`/fork`/`/reload` 绝不卸载）；
+  - **进程内 4 级优先级调度器**：`P1 Sidecar（最高） > P2 intent-router（1B） > P3 前台检索单条 bge-m3 > P4 后台 bge-m3 批量索引/蒸馏微批（最低）`；任意高优前台请求在途立即暂停新发出的后台微批。
+- **`model-router.ts`**：
+  - 确定性分工路由（移除本地隐私分流、本地 Reranker 与本地对话模型）：
+    - 前台主决策走 DeepSeek（默认思考模式；**优先复用同一模型的 `pi` 原生 `/thinking`（`thinkingFormat: "deepseek"`）切换思考/非思考**，兼容 `/model` 独立 ID，思考模式自动过滤 `temperature`/`top_p`；中途切模式在 TUI 提示「可能触发一次 Prompt Cache 重建」；复用 `RetrySettings` 默认最多 3 次指数退避，耗尽停机记 `failed (model_error)`）；
+    - 全部异步文本/总结任务（M1 Extractor/Merger/候选归并、M2 蒸馏、1B C2 摘要、会话标题）统一走云端 **DeepSeek 非思考模式**；**前台主模型流式生成期间暂停拉起新后台 DeepSeek 任务，让路或遇 429 走独立延迟退避队列（不消耗 `distill_jobs` `retry_count <= 3` 配额，连续受限超 30m 暂停并告警）**；
+    - 精排走国内第三方云端 Rerank（3s 硬超时静默回退 RRF）；1C 评估 Judge 固定走 GLM；1B 视觉/OCR 与联网按需走云端；不做跨厂商主模型自动故障切换；
+    - 复用 `pi` `ModelRegistry` 注入自定义/补充模型上下文窗口、最大输出与单价表。
 
-#### `[NEW]` `apps/personal-assistant/src/runtime/schema-version.ts` & `src/commands/migrate.ts`
-- 定义各持久化格式的 `schema_version` 与读取校验（`PA-NFR-03`）：旧版本提示运行 `/migrate`（先备份后迁移，可回滚），未知更高版本拒绝写入；M3 `manifest.json` 的模型与切分参数版本校验也走此模块。
+#### `[NEW]` `apps/personal-assistant/src/runtime/schema-version.ts`（1A 预留校验）& `src/commands/migrate.ts`（`[1C]`，`PA-NFR-03`）
+- 1A 为所有持久化格式（Profile YAML、Events JSONL、`TaskRun` 检查点、审批票据、Trace、`index_meta`）写入并校验 `schema_version`：遇到未知更高版本拒绝写入报 `SCHEMA_VERSION_MISMATCH`；`index_meta` 中嵌入模型/切分/分词参数变更时标记索引失效并提示 `/reindex` 重建。
+- `[1C]` 补齐 `/migrate` 先备份后迁移与回滚命令。
 
-#### `[NEW]` `apps/personal-assistant/src/runtime/model-router.ts`
-- 按任务类型固定路由（`PA-RUN-05`）：主决策与 L3 压缩走主模型；会话标题、事件记忆提取、L2 语义前缀、核心用户画像 Extractor / Merger / 候选池归并，以及前置意图路由、动作配额裁判与 Sidecar 风控等任务，统一通过 `src/intent/llm-client.ts`（本地 Ollama `qwen3-4b`，`think: false`、`num_ctx: 2048`）或配置的辅助模型执行，减少 8GB 显存模型换入换出抖动；不实现跨厂商云端主模型自动故障切换。
-- **隐私本地单向切换（选项 A）**：订阅 `intent:sync:routing`，当识别到高隐私内容或用户显式要求“全程用本地模型”（`preferLocal: true`）时，允许单向将当前/本会话主模型切换至配置的本地 Ollama 对话模型（切回云端主模型须经人工确认或开启新会话）。
-- **直接复用 `pi` 内置 `/thinking`、`/model` 与 `ModelRegistry`**（不重复注册 `/thinking`），自定义/补充模型窗口与单价注入 `ModelRegistry`，参数变化写入 Trace，不改静态前缀。
+#### `[NEW]` `apps/personal-assistant/src/extension.ts` & `src/cli.ts`（1A）
+- `cli.ts`：启动 `pi` 交互式 TUI，支持 `--workspace <dir>` 临时切换工作区；无论在哪个目录启动，**将所有会话 JSONL 平铺重定向至 `<assistant-workspace>/evidence/sessions/`**；通过 `DefaultResourceLoader` 设置 `noContextFiles: true`（或 `agentsFilesOverride`）关闭 `pi` 默认 `AGENTS.md` 祖先递归加载；配置损坏时放行 `/doctor` 与 `/setup` 进入安全诊断模式；挂入 `extension.ts`、内置 `skills/` 与独立子命令（`doctor`、`eval`）。
+- `extension.ts`：聚合各章子模块；在每次 `session_start`（含 `/resume` 切回）按最新 `ctx.cwd` 动态重算 `project_key`、层 1 写边界、`/trust` 门控与 `Memory TOC`，登记 `active_sessions` 租约，冻结 `Session-Locked` 配置与静态前缀，并触发启动期孤儿 `TaskRun` 收敛与漏蒸馏巡检；在 `session_shutdown` 按 `reason` 分流（全 `reason` 入队旧会话增量，仅 `reason === "quit"` 卸载 Ollama 显存、释放 `writer.lock` 与注销租约）。
 
-#### `[NEW]` `apps/personal-assistant/src/extension.ts` & `src/cli.ts`
-- `extension.ts`：聚合后续各章子模块（按里程碑逐步挂入 `ExtensionAPI`）。
-- `cli.ts`：启动 `pi` 交互式 TUI，加载 `extension.ts`、内置 `skills/`、默认选定 DeepSeek 模型，并支持独立子命令（后续挂入 `doctor`、`eval`）。
-
-**M1 验收标准**：执行启动命令进入 `pi` TUI，工作区三层目录与 `knowledge/` Git 仓库自动创建；每次运行生成唯一 `runId` 且 `TaskRun` 状态流转合法、未完成任务不会标记为 `completed`；与 DeepSeek 正常完成多轮工具调用对话，且开启思考模式时 `reasoning_content` 正常回传无 400 错误；配置文件含明文 Key 时启动报错，`/credentials set` 后正常连通；两个实例并发追加同一 JSONL 无交错与丢行；`schema_version` 不匹配时拒绝写入并提示 `/migrate`；`/thinking` 切换生效且静态前缀哈希不变。
+**M1 验收标准**：
+- Windows 运行时环境前置核查脚本通过（确认 `FTS5`、`sqlite-vec` 加载与预过滤策略、`Intl.Segmenter("zh-CN")`）；
+- 四区目录与 `knowledge/` 单仓（含标准 `.gitignore` 与局部默认 Git 身份）幂等初始化，所有启动目录会话平铺落入 `evidence/sessions/`；
+- 分层配置 TypeBox 校验生效，工作区企图覆写 `workspacePath`/`baseUrl`/安全开关被拒，配置损坏时仍可进入 `/doctor`/`/setup`，`Session-Locked` 变更不破当前会话前缀；
+- `TaskRun` 精简状态机合法流转，审批等待暂停 `max_duration` 计时，`waiting_for_approval → cancelled`、1A 单次预算护栏（25 轮/15m/费用 OR token）、`parentRunId` 继承未结 `taskId`、`superseded` 收口与 PID+启动时间孤儿收敛全部可测；
+- Deny-list 绝对优先于 `cwd` Allow-list，高危启动目录写入升层 3，`project_key = null` 规则准确；
+- DPAPI 单次批量解密、多实例 `mtime` 刷新、配置明文 Key 报错、子进程环境变量全量剥离生效；
+- `writer.lock` 多实例只读降级、被动接管与 `reason === "quit"` 才释放锁和显存生效；4 级本地 Ollama 调度器高优抢占后台微批生效，本地直连绕过代理；DeepSeek 多轮对话与 `/thinking` 切换正常。
 
 ---
 
-### Milestone 2（第 2 章）：上下文工程、状态栏、会话管理、首批 Skills 与三层保真压缩
+### Milestone 2（第 2 章）：上下文工程、四步入口流水线、解耦式回退、首批 Skills、C1/C2 两层压缩与 `[1B]` `intent-router`
 
-**目标**：建立 KV Cache 友好的静态前缀、确定性 `<agent_status>` 状态栏、TUI 实时 TODO 面板、会话生命周期命令、两项首批 Skills，以及不依赖纯提示词的三层对话压缩保真机制。
+**目标**：建立 KV Cache 友好的静态前缀（$\le 6,000$ Tokens）与 `AGENTS.md` 信任门控、四步确定性入口流水线与 `<agent_status>`（$\le 500$ Tokens）、合并验收条件的 `todo` 工具、1A 解耦文件撤销与 `FileStateTracker`、首批两项 Skills，以及 C1（1A）+ C2（`[1B]`）两层压缩保真体系与 `[1B]` `intent-router`。
 
-#### `[NEW]` `apps/personal-assistant/src/context/system-prompt.ts`
-- 监听 `before_agent_start`：设置个人助理角色 `customPrompt`、精简输出风格、意图澄清规则、**事实/推断/未验证假设区分规范（`KNO-005`）**与忠诚度守则，并在会话启动时从进程内存缓存读取 `<user_profile>`（$\le 1,500\text{ Tokens}$）与 **L2 近期活跃主题目录 `Memory TOC`（5~10 条、$< 100\text{ Tokens}$）** 静态注入 `sections.user_profile` 并锁定快照（方案 A，会话内保持字节级不变以保 Prompt Cache）。
-- 注册 `/snapshot-prompt` 命令：导出当前完整渲染后的静态前缀快照（供第 7 章版本对比）。
+#### `[NEW]` `apps/personal-assistant/src/context/token-estimator.ts`（1A）
+- 实现中英文混合 CJK 加权 token 估算器（替代纯英文 `chars / 4`），1A 即用于静态前缀（6K）、`<agent_status>`（500）、`<user_profile>`（1,500）、`Memory TOC`（400）、超长粘贴预览（1,000）、M1 单条 `80/30` 与文档切分预算；`[1B]` 复用于 C2 增量估算。
 
-#### `[NEW]` `apps/personal-assistant/src/commands/session.ts`
-- 会话生命周期扩展命令（`MEM-002`）：直接复用 `pi` 内置 `/session`、`/name`、`/export`、`/import`、`/tree`、`/fork`、`/clone`、`/resume` 与 `SessionSelectorComponent`（不覆盖原生命令），仅补充 `pi` 缺失的**关键词搜索、归档与按策略安全删除**子命令（明确提示影响范围且绝不删除 `knowledge/`）。
+#### `[NEW]` `apps/personal-assistant/src/context/system-prompt.ts` & `src/context/project-context.ts`（1A，`PA-CTX-01`、`PA-CTX-03`、`PA-CTX-06`）
+- **`system-prompt.ts`**：
+  - 显式通过 `customPrompt` 替换 `pi` 默认 Coding Agent `preamble`，并剔除 `pi` 内置 `docs` 段；
+  - 使用 Markdown + XML 双层结构，内置助理定位、**5 级指令冲突仲裁优先级**（`安全底线与硬规则 > 本会话显式用户指令(越新越优先) > [已信任项目 AGENTS.md > 显式 /skill:<name> > 模型自读 Skill] > <user_profile> > 全局默认风格`，外部内容不在序列内）、事实/推断/未验证假设区分规范（`KNO-005`）与整场不变环境常量（OS/Shell/工作区路径）；
+  - `session_start` 静态注入 `<user_profile>`（$\le 1,500$ Tokens）与 `<memory_toc>`（$\le 8$ 席、$\le 400$ Tokens）并字节级锁定；
+  - **静态前缀软预算 $\le 6,000\text{ Tokens}$**（不含 Tool Definitions），**严禁静默截断**；超限时 `session_start` 弹轻量告警并供 `/doctor` 按分段输出体积明细（核心指令 / `AGENTS.md` / Skill 目录 / 画像 / TOC）；
+  - 注册 `/snapshot-prompt` 导出完整渲染静态前缀快照。
+- **`project-context.ts`**：
+  - **零侵入接管 `AGENTS.md` 加载**：配合 `noContextFiles: true` 关闭 `pi` 祖先递归，改为直查 `ProjectTrustStore.get(cwd) === true`（严禁依赖 `ctx.isProjectTrusted()`，信任真相源为 `~/.pi/agent/trust.json`）；仅 `assistant-workspace`（默认信任）与已信任 `cwd` 及同 Git 仓根注入 `AGENTS.md`（可选 `AGENTS.override.md`，不加载 `CLAUDE.md`，绝不越仓根向上递归）；未信任目录跳过注入并提示 `/trust`（下个会话生效）；中途跨入其他目录按普通文件 `read`；
+  - **Skills 三方同名优先级与 `activeSkills[]` 分支持久化**：保留 `/skill:<name> [args]`，单个 `SKILL.md` 软上限 $\le 2,000$ Tokens；同名优先级为 **`已信任项目 Skill > knowledge/skills/ > 应用内置默认 Skills`**（覆盖记日志与 `/doctor`）；通过 `pi.appendEntry("active_skills", ...)` 按分支持久化 `activeSkills[]`（LRU 软上限 5，随 `/tree`/`/resume` 重建）；注册 **`/skills [list|off <name>|clear]`**（卸载仅移出 `<agent_status>` 与后续 C2 挂载，不改历史消息保缓存）；
+  - **自定义命令与重名保护**：加载 `knowledge/prompts/` 提示词模板；严格保护 `pi` 硬编码/原生与助理内置命令不被覆盖，重名直接拒绝注册并报 `CONFIG_INVALID`。
+  - *注：自定义用户钩子（`src/extensibility/user-hooks.ts`）归 `[1C]`，详见 M7/1C 收口说明。*
 
-#### `[NEW]` `apps/personal-assistant/src/context/todo.ts`
-- 注册专用工具 `todo`（支持 `rewrite` / `update_status`，字段含 `id / title / status / updatedAt`）。
-- 每次变更通过 `ctx.ui.setWidget("assistant-todos", ...)` 实时渲染到 `pi` 终端 TUI，同时持久化到会话状态文件供压缩外置恢复。
+#### `[NEW]` `apps/personal-assistant/src/context/input-pipeline.ts`（1A，`PA-CTX-01`、`PA-CTX-02`）
+- **四步入口流水线 Step ①（`input` 钩子，在 `/skill:<name>` 与提示词模板展开之前）**：
+  - 同时检测 `event.images` 与 `event.text` 中 `pi` TUI 剪贴板粘贴写入的 `os.tmpdir()/pi-clipboard-*` 临时图路径，统一搬运/保存至 `evidence/artifacts/<session>/<id>.<ext>`，清空 `images` 并替换为路径文本提示（主模型 `model.input` 不含 `"image"` 时绝不发图片块；1A 提示未启视觉，1B 提示按需调 `analyze_visual`）；
+  - 基于**展开前原始用户文本**执行**超长粘贴两级保护（`> 12KB`）**：原文落盘至 `evidence/artifacts/` 并标记确定性规则 `untrustedExternalInput = true`（1B 与 `intent-router` 取逻辑 `OR` 合并，且模型后续 `read` 该落盘件时将当前 `TaskRun` 置 `tainted`）；主消息体优先对 `> 2KB` 的围栏代码块/引用块按从大到小原位折叠替换为“头尾预览 + 落盘路径”直至回落 `<= 12KB`；纯长文本兜底按约 `1,000 Tokens` 截取首尾并向最近换行/段落边界收缩；内存中暂存原始文本供 1B `intent-router` 使用。
+- **`tool_result` 纯文本图片守卫**：主模型不支持图片输入且 `read`/MCP 返回 `image` 块时，剥离图片块（临时图先落盘 `evidence/artifacts/<session>/`）并替换为明确提示文本防幻觉。
 
-#### `[NEW]` `apps/personal-assistant/src/context/acceptance-criteria.ts`
-- 注册 `task_criteria` 工具（`PA-RUN-03`）：记录/更新结构化验收条件（`id / description / source: user | inferred / verify: code | human | judge / status`），用户原话条件保留原文，推断条件在 TUI 中标注供用户修正；条件清单作为外置核心状态随 L3 压缩原样挂载、随检查点持久化，并在 `<agent_status>` 中显示未满足条数。
+#### `[NEW]` `apps/personal-assistant/src/context/status-bar.ts`（1A，`PA-CTX-01`）
+- **冻结与角色交替折叠协议**：
+  - 在 `before_agent_start`（1B 等待 `intent-router` 同步屏障 `appendStatusFragment` 合并后）组装 `<agent_status>`，以 `role: "custom"`（`customType: "assistant_status"`, `display: false`）紧跟本轮 `user` 持久化（TUI 用户气泡零污染且永久冻结）；
+  - 在 `context` 钩子发往 DeepSeek 前确定性将紧邻 `user` 后的 `assistant_status` 折叠拼接至该 `user` 消息正文末尾（保持严格 `user`/`assistant` 角色交替且历史折叠字节级恒定，100% 保护 Prompt Cache）；
+  - 同轮多步工具调用中途严禁插入 `user`/`system` 消息，仅在关键状态跳变（连续失败告警、`todo` 变更等）时将**单行轻量状态尾注**直接追加在当步 `tool` 结果末尾。
+- **体积硬上限与 P3→P1 四级裁剪（$\le 500\text{ Tokens}$）**：复用 `ReadonlyFooterDataProvider` 获取 Git 分支；不在每轮重复不变环境信息，工具仅输出总次数 + 连续失败/近期异常或 Top-5；超 500 Tokens 时按 P3（工具统计/交互间隔/非紧急项）→ P2（`activeSkills[]`/`cwd`/Git）→ P1（`todo` 优先保 `in_progress` + `FileStateTracker` 新增漂移）顺序裁剪并保持 XML 标签完整，P0（分钟时间、`runId`/状态、全部硬告警如 `tainted`/`Sandbox: off (host-fallback)`/`Intent: degraded`/`Memory: read-only`）永不裁剪。
 
-#### `[NEW]` `apps/personal-assistant/src/context/project-context.ts` & `src/extensibility/user-hooks.ts`
-- `project-context.ts`（`PA-CTX-06`）：复用 `pi` `resource-loader.ts` 的 `AGENTS.md` 上下文文件与 `prompt-templates.ts` 提示词模板，会话启动时加载任务工作目录的 `AGENTS.md` 与工作区 `prompts/` 自定义命令，会话内不再变化。
-- `user-hooks.ts`：复用 `pi` 的 `ProjectTrustStore` 与内置 `/trust` 管理项目信任决策，读取配置中声明的 `before_tool` / `after_tool` 本地脚本钩子，在沙箱或受控读写区执行，结果只能追加报错或拒绝，不能放宽 M4 安全层判定；钩子脚本登记内容哈希，哈希变化即停用待人工复核。
+#### `[NEW]` `apps/personal-assistant/src/context/todo.ts`（1A，`PA-RUN-03`）
+- 注册合并验收条件的专用 `todo` 工具（取代原独立 `task_criteria` 工具），支持 `rewrite` / `update_status`，字段含 `taskId`、`id`、`title`、`status`（`pending | in_progress | completed | cancelled`）、`criteria?`、`verify?: "code" | "human"`、`verify_cmd?`、`verified?`、`verified_by?`、`cancel_reason?`、`cancelled_by?: "model" | "system"`、`updatedAt`。
+- **`verify_cmd` 执行时机与安全边界**：`verify: "code"` 不可由模型自置 `true`；标 `completed` 时 Harness 当场同步执行 `verify_cmd`（复用当前任务沙箱/宿主机安全管线、断网策略、默认 60s 超时与 C1 截断；退出码 0 置 `verified: true`，非 0 退回 `in_progress` 并回传截断输出自纠）；任务链收口前仅当通过后又发生过工作区写操作时重跑受影响的 `verify_cmd` 防回归；Headless 无沙箱降级时直接 fail-closed 置 `verified: false`。
+- **`verify: "human"` 跨轮核验**：仅允许模型在收到用户后续新消息后的新轮次置 `verified: true`（记录 `verified_by: "model_inferred_from_user"`），同轮未获用户新回复前禁止自置。
+- 通过 `ctx.ui.setWidget("assistant-todos", ...)` 实时渲染到 TUI，`<agent_status>` 紧凑展示进行中/待办项（最多 8 条）+ `done: N`。
 
-#### `[NEW]` `apps/personal-assistant/src/context/status-bar.ts`
-- 监听 `tool_result` 维护确定性计数器（各工具累计调用次数、连续失败次数与最近错误摘要）；复用 `pi` 导出的 `ReadonlyFooterDataProvider` 获取 Git 分支与变更通知。
-- 监听 `context`（每次 LLM 请求前）：当 `flags.statusBar` 开启时，在消息列表末尾追加单条 `<agent_status>` 用户角色消息（当前本地时间、距上次交互间隔、当前 `runId` 与 `TaskRun` 状态、活跃目录/Git 概览、工具计数与连续失败告警、当前 TODO 清单、**活跃 `ActionBudget` 剩余配额摘要**），不污染静态前缀。
+#### `[NEW]` `apps/personal-assistant/src/context/file-state-tracker.ts` & `src/commands/undo-edit.ts`（1A 前移，`PA-CTX-04`）
+- **解耦式回退（方案 C+ 增强，取代原联动 `/rewind`）**：
+  - **`FileStateTracker`**：统一 Windows 路径规范化，以自定义条目持久化至会话 JSONL 随 `entryId` 关联（支持 `/tree` 切分支与跨进程 `/resume` 按分支重放重建）；记录 `{ mtimeMs, size, lastSeenSha256 }`（单文件 `> 20MB` 跳 `sha256` 退化为 `mtimeMs + size`；分段 `read` 仍记整文件指纹）；在 `session_tree` 或新轮次前做两级快检并在 `<agent_status>` 注入新增漂移提醒（`bash` 改动轻提醒）；`edit` 或覆写已存在文件执行**过期读硬拦截**（目标已删报错，哈希不匹配或本分支从未 `read` 过直接返 `FILE_STALE_READ`）。
+  - **写前快照与 `/undo-edit` / `/redo-edit`**：仅托管 `knowledge/` 之外的外部受控目录 `cwd`（列表顶部固定说明 `knowledge/` 请走 Git 历史回滚、不含 `bash` 改动）；写前备份至 `state/backups/`（单文件 `> 20MB` 跳过备份升级层 3 显式确认）；按文件维度时间倒序单步撤销（记录 `before_sha256`、`after_sha256`、`entryId`、所属分支；新建文件 `before_sha256: null` 撤销即删除；恢复前核验磁盘哈希等于 `after_sha256`，被外部改写则拒静默覆写）；**分离 `undo` 历史栈与独立 `redo` 槽防乒乓**（误撤走 `/redo-edit` 恢复，该文件有新写入自动清空 `redo` 槽）；恢复后不刷新 `FileStateTracker` 迫使模型重读。
 
-#### `[NEW]` `apps/personal-assistant/src/intent/{index,schema,prefilter,prompt,llm-client,dispatcher,telemetry}.ts`
-- 前置意图识别中枢（`PA-RUN-07`）：内置于 `src/intent/`，严防膨胀为 God Router（剥离 `tool_search`、过程裁判、记忆精细抽取与具体业务路由）：
-  - `schema.ts`：使用 `typebox` 定义 `LLMIntentPayload` 与 `IntentEnvelope` v1.0（含 `budgets`、`riskRouting`、`memorySignal: { hasWriteSignal }`，不设同步 `memory_read` 推通道）；
-  - `prefilter.ts`：入口非人类来源跳过、`fast_path` 零模型直通、>800 字长粘贴剥离代码块并首尾各取 300 字防注入、150 Token 运行态快照装配及多模态附件保守标记（`hasOpaqueAttachment`）；
-  - `prompt.ts` & `llm-client.ts`：内置防误判 Few-shot（数量词/提问不误报配额），公共本地 Ollama `qwen3-4b` 客户端固定 `think: false`、`num_ctx: 2048`、`temperature: 0` 与 JSON Schema 结构化输出，2000ms 超时平滑降级 `fallback` 并置状态栏 `Intent: degraded`；
-  - `dispatcher.ts`：基于 `pi.events` 实现 `SyncDispatchContext`（`waitUntil` 同步屏障合计 $\le 500\text{ms}$ + `appendStatusFragment` 确定性排序写入 `<agent_status>`，**严禁修改 `systemPrompt` 静态前缀**），异步旁路（`intent:async:memory_write`、`intent:async:all`）与单轮 `ctx.signal` 解耦，仅绑定 `session_shutdown`；
-  - `index.ts` & `telemetry.ts`：挂载 `before_agent_start` 与 `session_tree` Replay 黏性状态；注册 `/intent last|stats|toggle` 及本地 Bad Case 隐式纠偏采集（下一轮执行 `/budget clear` 自动打标）。
+#### `[NEW]` `apps/personal-assistant/src/context/source-index.ts` & `src/context/compaction.ts`（1A C1+`SourceIndex`+回查；`[1B]` C2+`/pin`，`PA-CTX-02`）
+- **1A 基线**：
+  - **`SourceIndex` 采集与按分支持久化**：确定性采集已读/改/新建文件、URL、PDF 页码、M2 卡片、artifact 路径、失败命令与用户显式提及路径，持久化于会话 JSONL 并按活跃分支重放，1A 直接服务 `PA-CTX-05` 引用核验；
+  - **C1 写时落盘 + 冻结预览**：白名单**仅豁免 `read`**（沿用 `pi` 原生 2000 行 / 50KB 截断），其余全部工具输出（`bash`/`fetch_url`/`web_search`/`grep`/`find`/`ls`/`memory_get(includeRaw)`/`search_session_history`/`mcp__*` 等）超 `> 8KB` 或 `> 200 行` 时，复用 `pi` `truncateHead`/`truncateTail`/`formatSize` 落盘至 `evidence/artifacts/<session>/<id>.txt` 并冻结预览；**防套娃**（对 `evidence/artifacts/` 跑 `bash`/`grep` 超长禁止二次落盘，直接截断提示用 `read(offset, limit)`）；检索类按完整条数截断；
+  - **1A 压缩兜底**：保持 `pi` 原生 `usage` + overflow 自动 compaction 兜底；
+  - **`search_session_history(query, { includeAllBranches?, regex?, limit? })`**：默认复用 `ctx.sessionManager.getBranch()` 仅沿当前活跃分支检索（`includeAllBranches: true` 才跨分支并标注 `[非当前分支]`），默认字面量匹配且排除 `reasoning_content`/`thinking` 块，`regex: true` 校验语法/限长 $\le 200$/防 ReDoS 超时，默认 Top-10。
+- **`[1B]` C2 任务感知结构化摘要 + 保真四件套**：
+  - **双门限零侵入同步触发**：`min(contextWindow * 0.70, maxSoftTokens)`（`maxSoftTokens` 默认 `60_000`，可配 `16K–96K`）；在 `turn_end` / `agent_before_settle` 同步 `await` 云端 **DeepSeek 非思考模式**完成 C2 摘要并返回 `CompactionEntryDraft`（同时主动入队 M1/M2 `distill_jobs`），保留 `session_before_compact` 路由手动 `/compact [自定义指令]` 与极端 overflow 兜底（免审批弹窗，不与主循环并发）；
+  - **两级原子切分**：优先完整用户轮次边界；单轮超限复用 `pi` `compaction.ts` `isSplitTurn` 落在完整 `assistant(tool_calls) + 全部 tool 结果` 之后，前半段写入 `Progress In Current Turn`；
+  - **保真固定区块**：摘要包含 `Goal / Constraints / Decisions / Failed Attempts / Next Steps`；代码确定性在摘要固定区块挂载 `<pinned_requirements>`、展示侧 `SourceIndex`（**上限 $\le 800\text{ Tokens}$**，优先保已改/新建/本轮活跃/失败命令/关键 URL 与 PDF 页，折叠早期只读来源）以及 `todo`/`activeSkills` 压缩时刻快照（不改静态前缀）；
+  - **`/pin` & `/unpin`**：支持 `/pin <自定义文本>` 与无参 `/pin` 弹出当前分支历史消息列表按 `entryId` 钉住，按分支隔离持久化；新增总量硬上限 $\le$ 压缩阈值的 **20%**（调小窗口导致既有 `/pin` $> 20\%$ 仅预警不静默丢弃，$> 50\%$ 暂停自动压缩要求先 `/unpin`）；
+  - **无收益冷却防抖 & 2 次熔断与硬窗兜底**：单次自动 C2 释放 $< 15\%$ 且仍高于软阈值（低于 90% 硬窗）进入冷却（净增 `max(4_000, softThreshold * 0.15)` 后解冻）；连续失败 2 次报 `COMPACTION_CIRCUIT_OPEN` 熔断降级至 90% 硬窗缩窗兜底（仍超报 `CONTEXT_OVERFLOW`），手动 `/compact` 成功或新会话重置计数。
 
-#### `[NEW]` `apps/personal-assistant/src/runtime/action-budget.ts` & `src/commands/budget.ts`
-- 语义动作配额与自适应状态栏（`PA-RUN-06`）：
-  - **数据模型与作用域**：`ActionBudget { id, label, description, used, limit, scope: 'session' | 'run', conditional?, status: 'active' | 'exhausted', createdAt }`，与具体工具名解耦；`limit: 0` 统一表示零配额禁令；`scope = 'run'` 挂在 `before_agent_start` / `agent_end` 边界清理（严禁挂在 `turn_start`）。
-  - **订阅中枢与单向棘轮**：订阅 `intent:sync:budget` 消费 `BudgetIntent[]`（不再各自独立初筛调模）；`add_or_tighten` 自动生效（含 `limit: 0` 禁令），`request_relax` / `request_clear` 禁止自动生效，须 `ctx.ui.confirm()` 确认或提示走 `/budget`；通过 `sync.appendStatusFragment` 刷新 `<agent_status>` 并 `ctx.ui.notify()` 提示。
-  - **两级快筛裁判与并发硬拦截**：`tool_call` 时无活跃配额直接放行；元工具（`todo`/`task_criteria`/`tool_search`）跳过；单一语义内置工具（`read`/`ls`/`grep`/`find`）首次判定无关后会话内缓存 `(budgetId, toolName) -> irrelevant` 零延迟放行；仅对多态/外部工具复用 `src/intent/llm-client.ts` 裁判。维护在途占用 `inFlight`，`used + inFlight >= limit` 直接硬拦截并返回收敛提示；裁判超时/异常按工具风险等级分流（`readonly` 告警放行，`reversible_write`/`high_impact` 一律 **fail-closed** 阻断或转人工确认）。
-  - **按成功计次与分支恢复**：`tool_execution_end` 以 `event.isError === false` 为唯一成功扣次依据（失败仅释放 `inFlight`）；通过 `pi.appendEntry()` 持久化，并监听 `session_start` 与 `session_tree` 按当前分支路径重放重建。
-  - **自适应 TUI 与 `/budget` 命令**：使用独立 key `"action-budget"` 与 `"assistant-todos"` 共存（0 条隐藏、1 条 `ctx.ui.setStatus`、$\ge 2$ 条清空底部并切换 `ctx.ui.setWidget`；正常中性色、余 1 次琥珀色预警、耗尽红色 `(MAX)` / `(禁止)`）；注册 `/budget [add|set|clear]` 命令。
+#### `[NEW]` `apps/personal-assistant/src/commands/session.ts`（1A `/sessions`；`[1B]` 历史轮次列表，`PA-MEM-02`、`PA-CTX-04`）
+- **1A**：保留 `pi` 原生 `/resume`（全工作区原始选择器）及 `/session`/`/name`/`/export`/`/import`/`/tree`/`/fork`/`/clone`；新增 **`/sessions`** 命令提供按当前 `project_key` 过滤的关键词搜索、逻辑归档/取消归档（仅在 `state.sqlite` 打 `archived_at` 不挪 JSONL 保 `raw_pointers`，归档时入队未蒸馏收尾）与安全删除（校验 `active_sessions` 租约禁删活跃或他实例占用会话；展示受影响 M2 卡片、M1 引用与 artifacts 体积；确认后精确清理会话 JSONL、artifacts、登记/租约/检查点/队列/水位线与该会话专属 backups，明确保留 `knowledge/`、`parsed_cache/`、`feedback/`、`profile_candidates`、`profile_mutations` 与 `traces/`）。
+- **`[1B]`**：新增仿 Claude Code 的 TUI 当前分支纯键盘历史轮次选择列表（选中预览区同步列出该轮之后改动的文件清单，与 `/undo-edit` 解耦）。
 
-#### `[NEW]` `apps/personal-assistant/src/context/token-estimator.ts`
-- 实现中英文混合 token 估算器（CJK 字符按 ~1.2 token/字、ASCII 按 ~0.25 token/字符加权），替代纯英文 `chars / 4` 估算。
+#### `[NEW]` `apps/personal-assistant/src/intent/{index,schema,prefilter,prompt,dispatcher,telemetry}.ts`（`[1B]`，`PA-RUN-07`）
+- 内置于 `src/intent/`，直接复用 M1 公共层 **`src/runtime/ollama-client.ts`**（不再单独维护 `intent/llm-client.ts`）：
+  - `schema.ts`：TypeBox 定义 `LLMIntentPayload` 与 `IntentEnvelope` v1.0（1B 输出 `memorySignal: { hasProfileWriteSignal }` 与 `untrustedExternalInput`——与 1A 确定性规则取逻辑 `OR` 合并；移除 `privacySensitive` 与黏性路由状态机；`budgets` 留二期）；
+  - `prefilter.ts`：收窄 `fast_path` 仅过扩展系统命令、无自然语言纯附件与非人类来源（对 `/skill:<name> <args>` 与 `knowledge/prompts/` 模板仅审用户附带参数 `<args>`）；超长粘贴基于原始文本剥离代码块并**首尾各取 500 字**防注入；150 Token 运行态快照 + `hasOpaqueAttachment`；客户端强控 **$\le 1,750\text{ Tokens}$ 预算**（固定模板 $\le 800$ 超限启动即报 `CONFIG_INVALID`、快照 $\le 150$、输入 $\le 550$、输出预留 $\ge 250$）；
+  - `dispatcher.ts`：封装 `SyncDispatchContext`（推理硬超时 **1200ms**、其余同步订阅者 `waitUntil` $\le 300\text{ms}$、同步屏障总上限 **$\le 1500\text{ms}$**；`appendStatusFragment` 确定性写入 `<agent_status>`，严禁改写静态前缀）；异步旁路（`intent:async:memory_write`、`intent:async:all`）仅在 `session_shutdown (reason === "quit")` 中止；
+  - `index.ts` & `telemetry.ts`：预热未完走 `fallback` 仅标 `Intent: warming`（不弹醒目告警），真超时/异常走 `fallback` 弹醒目告警并标 `Intent: degraded`；已审轮次记录 `entry_id` 避免 M1 批量复扫；注册 `/intent last|stats|toggle` 及 Bad Case 采集（联动 `/memory undo`）。
 
-#### `[NEW]` `apps/personal-assistant/src/context/compaction.ts`
-- **L1 写时落盘 + 冻结预览**：在 `tool_result` 中检测超大输出（> 8KB 或 > 200 行），**复用 `pi` 导出的 `truncateHead` / `truncateTail` / `formatSize`** 生成预览与体积信息，完整内容落盘至 `evidence/artifacts/<session>/<toolCallId>.txt` 并冻结替换文本。
-- **L2 批量清理过期噪声**：在 `context` / `turn_end` 检测达 60%–65% 窗口阈值且 `flags.l2MicroCompact` 开启时，通过 `context_edit` 批量将早于最近 N 轮的只读大工具输出折叠为单行 artifact 指针（零 LLM 调用）。
-- **L3 任务感知结构化摘要 + 保真四件套**：监听 `session_before_compact`（70%–75% 触发）：
-  1. 代码确定性提取 `SourceIndex`（`readFiles`、`modifiedFiles`、`urls`、`pdfPages`、`artifacts`、`failedCommands`）；
-  2. 注册 `/pin` 命令标记不可压缩锚点消息，切分时强制原文保留；
-  3. 注入活跃 TODO 与外置硬约束到压缩提示词，要求输出结构化槽位（含 `Failed Attempts` 段），压缩完成后由代码强制挂载 `SourceIndex` 与外置状态；
-  4. **熔断器**：维护连续压缩失败计数，连续失败 2 次即熔断降级并提示用户；
-  5. 注册只读工具 `search_session_history(query, limit?)` 检索当前会话原始 JSONL 轨迹。
-
-#### `[NEW]` `apps/personal-assistant/skills/note-organization/SKILL.md`
-- 个人 Markdown 笔记整理 SOP（YAML frontmatter 规范、双链 `[[...]]` 维护、PDF 页码出处标注规则、事实/推断/待核验事项区分规范、目录 `_index.md` 同步更新）。
-
-#### `[NEW]` `apps/personal-assistant/skills/local-data-processing/SKILL.md`
-- 本地数据处理 SOP（强制沙箱 Python 脚本执行、禁止心算手抄、CSV UTF-8-BOM 与金额精度校验、单文件交互式 HTML 报告产出规范）。
+#### `[NEW]` `apps/personal-assistant/skills/note-organization/SKILL.md` & `skills/local-data-processing/SKILL.md`（1A）
+- `note-organization/SKILL.md`：个人 Markdown 笔记整理 SOP（YAML frontmatter 含 `source_doc`、双链 `[[...]]`、统一引用锚点 `[来源: ...]`、事实/推断/待核验区分、`_index.md` 标记区维护与 `apply_note_changeset` 批量整理）。
+- `local-data-processing/SKILL.md`：本地数据处理 SOP（强制沙箱 Python 执行及无 Docker 宿主降级告知、禁止心算手抄、CSV UTF-8-BOM 与金额精度校验、单文件交互式 HTML 报告规范）。
 
 **M2 验收标准**：
-- 长会话测试中静态前缀哈希 100% 不变，`<agent_status>` 仅出现在末尾；
-- TUI 实时显示 TODO 进度；`/session` 搜索、重命名、归档、导出与删除行为可验证；
-- 超大工具输出自动落盘并冻结预览；
-- 模拟中文长上下文触发 L2 -> L3 压缩后，`pinned` 消息原文、`SourceIndex` 路径/URL 与硬约束零丢失，且 `search_session_history` 可回查归档细节；
-- `task_criteria` 记录的条件在 L3 压缩后零丢失，存在未满足条件时 `TaskRun` 无法转为 `completed`；
-- 任务目录下的 `AGENTS.md` 被注入且会话内前缀哈希不变；`prompts/` 中的自定义命令可调用；试图通过钩子放行被层 1 拒绝的写入时仍被拒绝；
-- 语义动作配额（`PA-RUN-06`）：订阅 `intent:sync:budget` 后在状态栏/输入框上方（0/1/≥2 条自适应）及 `<agent_status>` 同步显示；`limit: 0` 禁令与单向棘轮生效；两级快筛生效，`event.isError === true` 不扣次，并发调用不穿透上限，`reversible_write`/`high_impact` 裁判超时 fail-closed，`scope: 'run'` 跨多轮工具调用不误清零，`/tree` 分支切换与重启后状态完整重建；
-- 前置意图识别中枢（`PA-RUN-07`）：仅写入 `<agent_status>` 不改 `systemPrompt` 静态前缀；数量词/提问不误报配额，长粘贴截断与非人类跳过生效；2000ms 超时降级 `Intent: degraded` 主对话不断；选项 A 隐私触发单向切本地模型，切回云端需确认；`/intent` 与 `session_tree` Replay 正常。
+- **1A**：静态前缀哈希 100% 不变（替换默认 `preamble`/剔除 `docs`、超 6K 告警不截断）；`AGENTS.md` 仅已信任目录/仓根注入（直查 `ProjectTrustStore.get(cwd) === true`）；`prompts/` 禁覆内置命令；`activeSkills[]` 分支持久化与 `/skills` 生效；四步入口流水线正确搬运 `event.images`/剪贴板临时图与两级折叠超长粘贴，`<agent_status>` $\le 500$ Tokens 含 P3→P1 裁剪且 `context` 折叠保角色交替；完成 DeepSeek `reasoning_content` 三项协议实测（同轮工具链、跨轮剥离与缓存对比、思考↔非思考互切）；`todo` 内置 `verify_cmd` 同步验收/写后回归与 `verify: "human"` 跨轮核验生效；`FileStateTracker` 过期读拦截 `FILE_STALE_READ` 与 `/undo-edit`（分离 `redo` 槽、$> 20\text{MB}$ 升层 3、排除 `knowledge/`）可测；C1 仅豁免 `read`、防 `artifacts/` 套娃、`search_session_history` 默认活跃分支+字面量+排除思考块；`/sessions` 搜索/逻辑归档/安全级联删除可验证；
+- **`[1B]`**：C2 在 `turn_end`/`agent_before_settle` 同步返回 `CompactionEntryDraft`（`maxSoftTokens = 60_000`），两级 `isSplitTurn` 切分、无收益 $< 15\%$ 冷却、2 次熔断与硬窗兜底、`/pin` 20% 硬帽与展示侧 `SourceIndex <= 800` Tokens 零丢失；`intent-router` 客户端 $\le 1,750$ 预算、仅审模板/Skill 参数、1200ms/1500ms 屏障、`warming`/`degraded` 区分、逻辑 `OR` 合并 `untrustedExternalInput` 与 `entry_id` 去重生效；TUI 当前分支历史轮次选择列表可用。
 
 ---
 
-### Milestone 3（第 3 章）：双层记忆系统与本地 Ollama 混合 RAG
+### Milestone 3（第 3 章）：长期记忆体系（M1/M2/程序记忆）、单库混合 RAG、引用锚点校验、变更审批与 `/setup` `/doctor`
 
-**目标**：落地三层分离持久化记忆（Layer 1 YAML Profile + Layer 2 只增 JSONL Events）、用户记忆控制与敏感凭证守卫，并为 1000+ Markdown/PDF 建成基于本地 Ollama 的结构感知切分与混合检索流水线。
+**目标**：落地 M1 核心用户画像全链路、M2 Append-Only 情景记忆与物化 Reducer、程序记忆 `experience/` 归口与 `/memory` 全量控制；建成单库 `index/knowledge.sqlite` 结构感知切分与混合 RAG 流水线、写后单文件即时索引、`PA-CTX-05` 锚点后置校验、单仓无分支 `apply_note_changeset` 审批，以及分级 `/setup` 与 `/doctor` 一键体检。
 
-#### `[NEW]` `apps/personal-assistant/src/memory/secret-guard.ts`
-- 实现确定性敏感凭证与强标识 PII 检测脱敏器（`MEM-007`、`SEC-008`、`PA-MEM-06`）：识别常见 API Key、Bearer Token、私钥块、连接串密码，以及身份证号、手机号、银行卡号等强标识 PII；明确放行个人健康、财务规划等高敏个人上下文描述；供 `profile-extractor.ts`、`profile-store.ts`、`event-store.ts`、M5 `html-report.ts` 与 M7 `trace-store.ts` 复用。
+#### `[NEW]` `apps/personal-assistant/src/memory/profile-store.ts` & `profile-extractor.ts` & `candidate-pool.ts` & `profile-merger.ts` & `profile-revoke.ts`（1A，`PA-MEM-06`）
+- **`profile-store.ts`**：管理 `knowledge/memory/profile/`（6 个槽位文件 `{slot_key}.yaml` + 含 ULID `id` 的 `suppressed.yaml` + `archive/YYYY.yaml`）；单条含 ULID `item_id`、`content`（CJK $\le 80$ Tokens）、`scope`（CJK $\le 30$ Tokens，AI 抽取硬限、用户编辑仅轻告警）、`locked?: boolean` 等字段；进程内存缓存（P99 $\le 10\text{ms}$）+ `session_start` 微秒级 `mtime` 快检自动重载；**YAML 损坏安全降级**（跳过损坏槽位保留旧缓存或暂空，报 `CONFIG_INVALID` 并暂停 Merger 写该槽）；注入态仅输出 `slot_key + content + scope`（$\le 1,500$ Tokens）。
+- **`profile-extractor.ts`**：统一调用云端 **DeepSeek 非思考模式**（砍掉空闲定时器、本地隐私分流与文本层凭证/PII 扫描）；1A 在 `session_shutdown`（全 `reason`）/`/compact` 前/启动期水位线巡检分批扫描（单批 $\le 6,000$ Tokens，与 M2 共用 `distill_jobs` 但独立水位线与已审 `entry_id`）；`[1B]` 订阅 `intent:async:memory_write`（硬前提 `hasProfileWriteSignal && !untrustedExternalInput` 且已审 `entry_id` 去重防复扫）；**`/fork`/`/clone` 继承分叉前已审 `entry_id` 防刷 `distinct_sessions`**；**单轮 `hasExternalSource` 标记**控制跨轮确认（涉外轮禁止带上一条助手消息，跨轮确认一律标 `inferred` 进候选池）；归属过滤仅放行 `user_self_fact`；`evidence_quote` 置前 + 归一化容错匹配；显隐式三重铁律输出 `NOOP / OBSERVE_FACT / CLOSURE_EVENT / REVOKE_INTENT`。
+- **`candidate-pool.ts`**：持久化于 `state/state.sqlite` `profile_candidates`；同槽位先经文本/`bge-m3` **粗筛 Top-10 候选**再送云端非思考模型归并；确定性晋升门槛 `distinct_sessions >= 3` 且跨度 $\ge 2$ 天；未晋升自动清理期 **30 天**；命中 `CLOSURE_EVENT` 同步关闭清理对应未晋升线索。
+- **`profile-merger.ts`**：进程内串行队列（`concurrency = 1`）+ `state/writer.lock` 保护（未持锁只读入队）；写前磁盘 `sha256` 乐观并发防覆盖手工编辑（冲突重读重试 1 次）；`user_manual` 禁被 `inferred` 覆盖，`locked === true` 禁静默更新与淘汰；`suppressed.yaml` 防复生（同槽位文本相等或 `bge-m3` 余弦 $\ge 0.85$；Ollama 不可用退纯文本且 `inferred` 暂留候选池；用户再次 `explicit` 声明时自动移出抑制表并清向量缓存）；**四级淘汰顺序**（① 过期/临近过期 `temporary` → ② 其余 `temporary` LRU → ③ `unclassified_facts` LRU → ④ `permanent` `inferred` LRU；`user_manual`/`locked`/`hard_constraints` 永不自动淘汰）；按单条 item 生成 `mutation_id` 写入 `state.sqlite` `profile_mutations`（保留最近 20 条）支持多步真逆向 `/memory undo [mutation_id]`（指定历史 ID 前校验当前值一致性，精准处理 `ADD`/`UPDATE`/`DELETE` 的抑制表、归档去重与源候选），并仅对变更路径 `git add -- <paths>` 提交。
+- **`profile-revoke.ts`（1A）**：暴露极简只删不写工具 `profile_revoke(slot_key?, keyword?, item_id?, reason)`：精准命中单条同步删并写 `suppressed.yaml`（`reason: "user_revoked"`）+ 清候选池 + 记 `profile_mutations`；模糊命中多条返回候选列表让用户确认；未持锁且主实例存活报 `LOCK_TIMEOUT`；`TaskRun.tainted` 或本轮 `untrustedExternalInput === true` 时强制转层 3 人工确认防注入清空画像。
 
-#### `[NEW]` `apps/personal-assistant/src/memory/profile-store.ts` & `profile-extractor.ts` & `candidate-pool.ts` & `profile-merger.ts`
-- `profile-store.ts`：管理 `knowledge/memory/profile/`（6 个预制槽位：`identity_role / domain_tools / output_preference / hard_constraints / active_goals / unclassified_facts`、`suppressed.yaml` 与 `archive/` 冷归档）；提供进程内存缓存实现主链路 P99 $\le 10\text{ms}$ 零延迟读取；支持 `source: user_manual | ai_extracted` 自动打标、1,000–1,500 Tokens 预算控制与 LRU 淘汰（优先淘汰 `temporary`），以及紧凑 `<user_profile>` 渲染。
-- `profile-extractor.ts`（无状态抽取器）：异步订阅 `intent:async:memory_write`（**防投毒硬前提：`hasProfileWriteSignal === true` 且 `untrustedExternalInput === false`**），或会话结束/空闲超时（15–30 分钟）异步触发（$\le 5\text{s}$），并受 GPU 错峰调度控制（前台 `before_agent_start` 触发时让路）；执行归属判定过滤（仅放行 `user_self_fact`）、凭证/强标识 PII 过滤、证据原话严格前置子串校验与显隐式三重铁律，输出 `NOOP / OBSERVE_FACT / CLOSURE_EVENT / REVOKE_INTENT` 观察信号；`inferred` 禁止直写核心画像。
-- `candidate-pool.ts`（候选观察池）：接收 `inferred` 条目，持久化于 `index/memory.sqlite` 的 `profile_candidates` 表，按同槽位筛选 + 规则 + 轻量 LLM 归并同类线索（不强依赖向量库），累加 `distinct_sessions` 与时间跨度；执行确定性晋升门控（`distinct_sessions >= 3` 且首次与最近跨度 $\ge 2$ 天，取消 LLM 自评置信度）；超过 14 天未晋升自动清理。
-- `profile-merger.ts`（有状态合并器）：读取当前核心画像 + `suppressed.yaml` + 新增信号/晋升候选，输出增量 Patch（`ADD / UPDATE / DELETE / NOOP`）；实现同义压缩、冲突覆写转 `archive/` 冷归档、`user_manual` 权威锁定与 `suppressed_items` 防复生（仅 `explicit` 或手动重新添加可解除）；支持 `temporary` 默认 `TTL = 30` 天滑动续期、每日巡检过期归档及 `CLOSURE_EVENT` 即时清理；`explicit` 静默落盘后弹出轻提示（含 `/memory undo` 入口）。
+#### `[NEW]` `apps/personal-assistant/src/memory/memory-index-db.ts` & `event-store.ts` & `m2-distill.ts` & `src/commands/memory.ts`（1A，`PA-MEM-07`、`PA-MEM-02`）
+- **`event-store.ts`**：管理 `knowledge/memory/events/YYYY-MM.jsonl`（Git 唯一真相源，严格只向当月末尾 Append-Only；ULID `id`、`op: "ADD" | "UPDATE" | "SUPERSEDE" | "DELETE"`、`target_id` 一律指向目标卡片根 ID、`project_key`+`project_label`、`expires_at` 与基于 `entry_id` 的 `raw_pointers`）。
+- **`memory-index-db.ts`**：管理纯派生 `index/memory_index.sqlite`（`index_meta`、`episode_cards`、`episode_fts`、`episode_vec`、`suppressed_meta`/`suppressed_vec`）；严格按 `YYYY-MM.jsonl` **文件名升序 + 物理行号升序重放**执行确定性物化 Reducer（免疫时钟回拨；`UPDATE` 省略保留 / `[]` 或 `null` 显式清空 / 追溯字段去重追加；`SUPERSEDE` 单条原子事件同事务置旧卡失效并建新根卡；`DELETE` 最小字段墓碑）；提供 `session_start` 单次 SQL 生成双池冻结 **`Memory TOC`**（$\le 8$ 席、$\le 400$ Tokens；当前项目池 5 席不设 30 天门槛、全局近期池 30 天窗口且单外部项目 $\le 2$ 席；超 400 Tokens 先裁全局尾再裁项目尾）。
+- **`m2-distill.ts`**：
+  - 在 `session_before_compact`（含 1B C2 触发点）、`session_shutdown`（全 `reason` 毫秒级入队）、`/memory flush` 与启动期漏蒸馏巡检（复用 `active_sessions` 租约表跳过他实例活跃会话，空闲 $> 30\text{m}$ 补队）写入 `state/state.sqlite` `distill_jobs`（幂等键 `(session_id, start_entry_id, end_entry_id, job_type)`）；
+  - 统一调用云端 **DeepSeek 非思考模式**（无 `localOnly` 本地分流）；按分支维护 `distill_watermarks`（`/fork`/`/clone` 创建非空新会话自动继承分叉叶子 `leafId` 为 M1+M2 初始水位线）；计算与已蒸馏路径最近公共祖先 `e2`，读取 $\le 2\text{K}$ 只读背景 + $\le 10\text{K}$ 待蒸馏增量执行 **12K 分片**依次蒸馏推进水位线；折叠 `untrustedExternalInput` 防投毒；检 Top-3 相似活跃卡执行 `ADD/UPDATE/SUPERSEDE/NOOP`；
+  - 持 `writer.lock` 实例以 `concurrency = 1` 串行消费，常规业务失败退避重试 $\le 3$ 次转 `failed` 死信跳过；前台让路或遇 429 走独立延迟退避不耗重试配额；后台 `bge-m3` 微批（`4–8` 条/批）接入 M1 `ollama-client.ts` 4 级调度器让路。
+- **`commands/memory.ts`**：注册 M1 命令 `/memory list [--suppressed]`、`/memory show|add|edit|delete|lock|unlock`、`/memory undo [mutation_id]`、`/memory unsuppress <id>`；M2 命令 `/memory events [query]`、`/memory forget <evt_id>`、`/memory flush`、`/memory retry-failed`；**全局持久开关 `/memory off|on`**（写 `state.sqlite` `runtime_flags` 跨实例共享：即时停入队、暂停消费 `distill_jobs`、记 `skipped_memory_off` 单调推进水位线不翻旧账、记忆工具返回关闭提示；下个会话取消静态前缀注入；不增设破坏不可变日志的 `/memory purge`）。
 
-#### `[NEW]` `apps/personal-assistant/src/memory/memory-db.ts` & `event-store.ts` & `l2-distill.ts` & `src/commands/memory.ts`
-- `memory-db.ts`（`PA-MEM-07`）：基于 Node 22 `node:sqlite` 管理 `index/memory.sqlite`（`.gitignore` 排除，存 L2 情景卡片 FTS5、本地 `bge-m3` 向量表、`distill_jobs` 持久化队列与 `profile_candidates` 表），与 `events/YYYY-MM.jsonl` Git 真相源同步且支持从 `events/` 全量重建。
-- `event-store.ts`：管理 `knowledge/memory/events/YYYY-MM.jsonl`（Git 唯一真相源，只增不改 ADD-only，支持 `supersedes` 链解析与过期标注）及近期活跃主题目录 `Memory TOC` 生成（5~10 条、$< 100\text{ Tokens}$）。
-- `l2-distill.ts`（`PA-MEM-07`）：
-  - 在 `session_before_compact`（`/compact` 前）与 `session_shutdown` 时**不阻塞退出**，毫秒级向 `distill_jobs` 写入 `pending` 作业（含 `sessionId`、`branchLeafId`、`startEntryId`、`endEntryId`、`localOnly`）即放行；
-  - 由后台 worker 或下次 `session_start` 空闲窗口以 `concurrency = 1` 串行消费；**前台 `before_agent_start` 触发时立即暂停未发出的本地 Ollama 后台任务让路**；
-  - 仅通过 `ctx.sessionManager.getBranch()` 提取自水位线 `lastDistilledEntryId` 至今的活跃主干（忽略 `/tree` 废弃分支），剔除 `untrustedExternalInput === true` 材料；含隐私/黏性轮次走本地 `qwen3-4b`，否则走云端高性价比模型；写前查 `bge-m3` Top-3 相似 `active` 卡片做 `ADD / UPDATE / SUPERSEDE / NOOP` 四选一去重并刷新 Memory TOC。
-- `commands/memory.ts`（`MEM-005`、`PA-MEM-06`、`PA-MEM-07`）：注册 `/memory list|show|edit|delete|undo|flush|lock|off|on` 命令，支持按槽位查看/增改（自动标 `source: "user_manual"`）/删除（自动写 `suppressed.yaml`）、`/memory undo`（一键撤销最近一次 L1 静默写入并联动 Bad Case 补打 `implicitCorrection: true`）、`/memory flush`（手动触发主干 L2 蒸馏）与 `/memory lock`；支持对话内即时撤回指令；关闭记忆后不注入也不写入新记忆。
+#### `[NEW]` `apps/personal-assistant/src/rag/parser.ts` & `scripts/parse_pdf.py`（1A）+ `[1B]` `scripts/parse_office.py` & `src/rag/ocr-cache.ts`（`PA-MEM-03`、`PA-MEM-05`）
+- **1A Markdown / TXT 解析**：复用 `pi` `parseFrontmatter`/`stripFrontmatter` 提取 `title`/`tags`/`date`/`aliases` 及 `source_doc: string | string[]`、标题层级树与双链 `[[...]]`；零依赖确定性解码（BOM → 严格 UTF-8 → 严格 GB18030，二进制或失败报 `ENCODING_ERROR` 记 `failed_corrupted`）。
+- **1A 纯文本 PDF 解析（本机 `python3` + `pymupdf`）**：通过 `scripts/parse_pdf.py` 按页提取文本与表格、过滤重复页眉页脚、保留精确 `page_num`/`page_range`（缺失 `python3+pymupdf` 不阻塞启动与 MD/TXT，标 `skipped_missing_parser`）；**1A 前移加密与逐页低文本密度检测**（`< 30` 字/页）：加密标 `skipped_encrypted`，全扫描标 `skipped_needs_ocr`，混合 PDF 文本页照常入库并标 `partial_needs_ocr` 记录待 OCR 页码与正文占位符。
+- **`[1B]` 多格式解析与云端 OCR 成本闸门**：扩展支持 `evidence/raw_docs/` 下 `.docx`/`.pptx`（记 `slide_range`）/`.html`（留源 URL）/`.epub`/独立图片与扫描/混合 PDF 缺失页云端 OCR；单次自动云端 OCR 设硬上限 **$\le 10$ 页**（超限暂停报 `OCR_PAGE_LIMIT_EXCEEDED`，支持确认或 `/reindex <path> --pages 1-20` 放行）；**原始转写按源文件 `sha256` 持久缓存至 `evidence/parsed_cache/<sha256>.json`**，`index/` 重建零重复扣费。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/parser.ts` & `scripts/parse_pdf.py`
-- Markdown 解析：直接复用 `pi` 导出的 `parseFrontmatter` / `stripFrontmatter` 提取 YAML frontmatter，并提取 `H1–H3` 标题面包屑与双链。
-- PDF 解析：调用 Python `pymupdf` 脚本按页提取文本与表格，过滤跨页重复页眉页脚，记录精确 `page_range: [start, end]`；检测低文本密度扫描页并打 `needs_visual_ocr` 标记。
-- 其他格式解析（`PA-MEM-05`，新增 `scripts/parse_office.py`，在沙箱镜像内运行）：`.docx`（标题层级 + 表格转 Markdown）、`.pptx`（按页标题/正文/备注，记录 `slide_range`）、`.html` 剪藏（正文抽取，保留源 URL 与抓取时间）、`.epub`（按章节）；独立图片笔记打 `needs_visual_ocr`；不支持的格式进入索引报告。
-- 解析 frontmatter / 目录配置中的 `cloud: deny` 标记并写入 chunk 元数据（承接 `PA-SEC-07`）。
+#### `[NEW]` `apps/personal-assistant/src/rag/chunker.ts`（1A）
+- 结构感知递归切分：`H1 -> H2 -> H3 -> 空行段落 -> 句子`，PDF 强制绑定 `page_num`/`page_range`；
+- 原子块（代码/表格/公式）整块上限 1200 Tokens，**超 1200 Tokens 续块拆分**（超大表格按完整行拆且每续块自动重复表头 `[表格续块 i/N]`，超大代码块/公式补围栏语言 `[代码续块 i/N]`）；
+- 目标 350–600 / 常规上限 800 / 同章 15% 重叠 / `< 80` 字合并；全量拼接确定性结构前缀 `[文档 | 路径 | 章节 | 页码 | 标签 | 更新]`（零 LLM 成本）；
+- **程序记忆 `knowledge/experience/*.md`**：校验必备 frontmatter（`title`/`when_to_use`/`symptoms?`/`tags`/`status`），单篇超 600 字入库不截断但 `/doctor` 告警，**全阶段始终整篇单块入库**（重点索引元数据字段、过滤 `deprecated`、禁止时间衰减）。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/chunker.ts`
-- 实现结构感知递归切分：
-  - 按 `H1 -> H2 -> H3 -> 段落 -> 句子` 切分；
-  - 保护代码块、表格、公式原子块不被拦腰切断（原子块上限 1200 tokens）；
-  - 目标 350–600 tokens、常规上限 800 tokens、同章节 15% 重叠、< 80 字短块合并；
-  - 全量强制拼接 L1 确定性上下文前缀 `[文档 | 路径 | 章节 | 页码 | 标签 | 更新日期]`，支持按配置对无结构长 PDF 开启 L2 本地 Ollama 语义前缀。
+#### `[NEW]` `apps/personal-assistant/src/rag/knowledge-db.ts`（1A，替代旧 `index-store.ts`）
+- 单库事务管理 `index/knowledge.sqlite`（`index_meta`、`file_manifest`、`chunks`、`chunks_fts` FTS5 存 `Intl.Segmenter` 预分词影子列 `content_segmented`、`chunks_vec` `sqlite-vec`）；
+- 仅扫描工作区固定白名单目录（`knowledge/notes/`、`knowledge/experience/`、`evidence/raw_docs/`，排除 `memory/`/`skills/`/`prompts/`/`.git/`，`_index.md` 不切块）；自动维护 `knowledge/notes/_index.md` 标记区 `<!-- auto-index:start/end -->`（保留区外手写内容）；
+- `session_start` 后台异步增量扫描 + `/reindex` 手动重建（不启常驻 `fs.watch`，已跳过/失败未改动文件启动扫描略过）；**本会话写后单文件即时索引**：持 `writer.lock` 时经助理工具写入白名单目录文件，立即同步单文件毫秒级 FTS5 + `file_manifest` 并在**同一事务内删除旧 `sqlite-vec` 向量置 `vector_status = "pending"`**，再按 M1 4 级调度器低优异步补算 `bge-m3` 置 `ready`。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/ollama-client.ts`
-- 封装本地 Ollama HTTP API：`embed(texts, model="bge-m3")`、`rerank(query, docs)`（兼容 Ollama / 本地轻量 reranker 端点）与健康检查。
+#### `[NEW]` `apps/personal-assistant/src/rag/retriever.ts` & `src/rag/tools.ts`（1A）
+- **单库混合检索流水线**：FTS5 查询经 `Intl.Segmenter` 去停用词、双引号安全转义后以 **`OR` 连接交由 `bm25()` 排序**（双引号短语与代码/路径标识符高权重）→ 元数据预过滤（不支持原生预过滤则过采样 `30 -> 120` 后过滤）→ FTS5 Top-30 + `sqlite-vec` Top-30（Ollama 离线自动降级纯 FTS5 标 `degraded: "fts_only"`）→ 本地 RRF（`k = 60`）Top-20 → **国内第三方云端 Rerank（3s 硬超时静默回退 RRF）**输出默认 `top_k = 6`（硬上限 `12`）→ 同文档邻块合并 + **单文档及 `source_doc`（单值/数组）同源簇席位限流（最多 `ceil(top_k / 3)` = 2 席）**。
+- **工具集**：
+  - `search_knowledge(query, type?: "all" | "note" | "raw_doc" | "experience", dir?, tags?, top_k?)`（默认 `"all"`，`experience` 整篇返回标 `[type: experience]`）；
+  - `browse_knowledge_index(dir?)`（读 `_index.md` 及 `experience/` $\le 25$ 篇时的全量 `id + when_to_use` 清单）；
+  - `memory_search(query, options?)`（`bge-m3` 余弦主底线默认 `0.50` 可配 + 确定性高区分度词法条件绕过 + 回退 RRF 按理论上限 $S_{\max} = \frac{1}{k+1}$ 比例归一化 + $\text{final\_score} = 0.80 \times \text{relevance} + 0.20 \times 0.5^{d/45}$ 软衰减 + 三轨退场 + 离线纯 FTS5 降级）；
+  - `memory_get(id, includeRaw?)`（展开物化卡片，`includeRaw: true` 沿 `parentId` 链精准抽取活跃分支原文，删会话平滑返 `{ raw: null, reason: "session_deleted" }`）；
+  - 手动重建命令 `/reindex`（1B 支持 `/reindex <file> --pages 1-20` OCR 放行）。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/index-store.ts`
-- 基于 Node 22 `node:sqlite` 管理 `index/fts.sqlite`（FTS5 存 `Intl.Segmenter` 中文预分词文本）与 `index/vectors.db`（存 chunk 元数据与 float32 向量 BLOB），配合 `index/manifest.json` 的 `sha256` 实现单文件秒级增量更新与一键全量重建。
-- 写入统一经 M1 `file-lock.ts` 单写者锁；`manifest.json` 带 `schema_version` 并记录嵌入模型、Reranker、分词与切分参数版本，任一变化时标记向量失效并要求全量重建（`PA-NFR-02`、`PA-NFR-03`）。
+#### `[NEW]` `apps/personal-assistant/src/rag/citation-verifier.ts`（1A，`PA-CTX-05`）
+- 流式生成完毕 5ms 内确定性校验统一结构化锚点（`[来源: notes/foo.md]`、`#标题`、`#p12`、`#p12-14`、`memory:evt-xxx`、`https://...`），自动忽略 Markdown 围栏代码块与行内代码，不对语义转述做逐字比对；
+- 按统一路径别名映射（`notes/`↔`knowledge/notes/`、`raw_docs/`↔`evidence/raw_docs/`、`experience/`↔`knowledge/experience/`、Windows 大小写不敏感）、标题归一化与跨页范围规则核对当前活跃分支 `SourceIndex`；
+- **绝不推翻重跑思考链或改写持久化助手消息**，未命中项仅在 TUI 回复末尾展示醒目的 `[引用核验警告: ...]` 并写入 Trace / `pi.appendEntry` 审计条目。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/retriever.ts` & `src/rag/tools.ts`
-- 实现完整混合检索流水线：元数据预过滤 -> BM25 Top-30 + 向量 Top-30 -> RRF 融合（`k=60`，默认 `0.5/0.5`，精确路径/代码/引号查询动态倾斜 `0.7/0.3`）取 Top-25 -> 若 `flags.reranker` 开启则精排取 Top-6~8 -> 合并同文档相邻命中块并附精确出处与 `supersedes` 状态。
-- 注册 Agentic RAG 与记忆工具：`search_knowledge`、`browse_knowledge_index`，以及 L2 两阶段拉取工具 `memory_search`（含软作用域、时间衰减、命中强化、原始余弦+BM25 双重阈值熔断允许空返、绝对日期 + `confidence` 紧凑摘要）与 `memory_get(id, includeRawL3?)`（展开卡片与按 `l3_pointer` 下钻 L3 JSONL），外加手动建索引命令 `/reindex`。
-- **云端外发边界（`PA-SEC-07`，`src/security/cloud-boundary.ts`）**：`cloud: deny` 的 chunk 返回给主模型时只给标题与路径；用户单次审批放行时记审计；所有返回片段外发前过 `secret-guard.ts`。
+#### `[NEW]` `apps/personal-assistant/src/tools/note-changeset.ts`（1A，`PA-MEM-01`）
+- **单仓无分支更新与分级审批**：`knowledge/` 常驻 `main` 分支，所有提交严格限定路径 `git add -- <paths>`（遇 `.git/index.lock` 退避重试 3 次，失败报 `LOCK_TIMEOUT`）；
+  - `knowledge/notes/` 单轮新建 $\le 3$ 篇（Windows 大小写不敏感判重不存在）免弹窗直落盘提交，超 3 篇自动转批量 Changeset；
+  - `knowledge/experience/*.md` 无论新建还是修改均强制人工 Diff/Changeset 审批；
+  - 已有笔记单文件修改走 `renderDiff` 确认；批量整理注册 **`apply_note_changeset(operations, commitMessage)`**（限定 `notes/` 与 `experience/`，TUI 汇总面板纯键盘切看各文件 `renderDiff` 并支持全部批准/剔除单文件/全部取消；构建预览记录 `base_sha256`，落盘前逐文件 TOCTOU 复核漂移报 `FILE_STALE_READ`；写前临时备份遇 `EBUSY` 等失败整批回滚；成功后打包 1 条限定路径 Git commit 并触发写后单文件即时 FTS5 同步）。
 
-#### `[NEW]` `apps/personal-assistant/src/rag/citation-verifier.ts`
-- 引用确定性校验（`PA-CTX-05`）：在 `turn_end` 从回答与交付物中提取路径、章节、页码、引号原文与 URL，校验路径存在、页码在范围内、引号原文经空白与全半角归一化后能在对应 chunk/页面匹配、URL 出现在本会话 `SourceIndex`；失败项在 TUI 标红并作为纠正消息回传模型，仍失败则标注“未验证”。
-
-#### `[NEW]` `apps/personal-assistant/src/commands/setup.ts`
-- `/setup` 首次导入向导（`PA-MEM-04`）：配置工作区与笔记目录 -> 扫描文件数、格式分布与扫描页数 -> 预估耗时、资源占用与云端 OCR 费用，并列出各云端通道会收到的数据 -> 确认后分批建索引；进度按批写入 `manifest.json`，中断后断点续建；支持并发与批大小限速；结束输出导入报告（成功 / 失败 / 跳过 / 不支持）。
+#### `[NEW]` `apps/personal-assistant/src/commands/setup.ts` & `src/commands/doctor.ts`（1A，`PA-MEM-04`、`PA-SEC-07`）
+- **`/setup`（分级可跳过、幂等可重入）**：
+  - 1A 必填三项：① DeepSeek API Key（DPAPI 加密落盘）；② Ollama 连通性、`OLLAMA_MAX_LOADED_MODELS >= 2` 与 `qwen3-4b`/`bge-m3` 就绪校验（缺失给 `ollama pull` 命令并询问拉取，支持显式跳过降级）；③ 四区目录与 `knowledge/` Git 单仓初始化（检测 `git.exe`/Git Bash、写 `.gitignore`、缺失全局身份写局部默认身份、引导本机 `python3+pymupdf`）；
+  - 可选跳过项（云端 Rerank、1B 视觉/OCR、1C GLM Judge、Docker 沙箱 + 无 Docker 场景 B 宿主受控执行及联网风险告知）与云端通道数据流向透明告知；
+  - 首次仅扫描工作区白名单目录，基于 `file_manifest` 分批限速断点续建索引并维护 `_index.md`，输出完整导入报告。
+- **`/doctor`（1A 一键体检，配置损坏亦放行进入安全诊断模式）**：确定性检查 DeepSeek/Rerank 连通、DPAPI 批量解密与明文残留告警、Ollama 直连绕代理及 `OLLAMA_MAX_LOADED_MODELS >= 2` 双模型驻留、Node.js 版本、`git.exe`/Git Bash/`knowledge/` 局部身份与 `.gitignore`、`python3+pymupdf`、工作区磁盘剩余空间（默认 `< 2GB` 告警）、`Intl.Segmenter('zh-CN')`、`sqlite-vec` 加载与预过滤能力、`index/*.sqlite` 完整性、`state/writer.lock` 残留死锁清理、`state/state.sqlite` `PRAGMA integrity_check` 及损坏备份重建、`distill_jobs` 积压/死信数、静态前缀体积（超 6K 输出分段明细）、M1 损坏槽位与保护项超限、`experience/*.md` 超 600 字告警、Docker 沙箱状态与宿主联网告知，以及 `knowledge/memory/` Git 干净度（`notes/` 未提交仅中性提示），异常输出标准 `AssistantErrorCode` 与修复指引（M5 扩展 Docker 镜像深检）。
 
 **M3 验收标准**：
-- 模拟写入 200+ Markdown 与多份含表格/页码 PDF，增量重建索引无报错；
-- 精确术语、同义词语义、跨页 PDF 片段、带 `supersedes` 冲突的多会话事件均能准确召回并附精确文件路径与页码；
-- `/memory off` 后不注入也不追加新记忆；尝试写入含明文 API Key 或强标识 PII（身份证号/手机号/银行卡号）的记忆条目被 `secret-guard.ts` 拦截，个人健康/财务高敏上下文允许正常写入；
-- 核心画像全链路验证：假设/第三方/一次性任务被 `profile-extractor.ts` 丢弃，外部不可信输入（`untrustedExternalInput === true`）被防投毒硬闸门拦截，幻觉原话被子串硬校验拦截；`inferred` 线索入 `profile_candidates` 并经 `distinct_sessions >= 3` 且跨度 $\ge 2$ 天后晋升；`/memory` 手动增改自动标 `source: user_manual` 不被 `inferred` 覆盖，删除或 `/memory undo` 写入 `suppressed.yaml` 后同类 `inferred` 无法复生；`temporary` 条目支持 30 天 TTL 滑动续期与 `CLOSURE_EVENT` 清理，超 1,500 Tokens 触发 LRU 淘汰；
-- L2 情景记忆与调度验证（`PA-MEM-07`）：`session_start` 注入 `< 100 Tokens` 的 Memory TOC 且全会话不变；`memory_search` 低相关查询触发双重阈值熔断空返，高相关返回绝对日期摘要，`memory_get(id, true)` 成功下钻 L3 JSONL；`session_shutdown` 毫秒级入队 `distill_jobs` 不阻塞退出，前台 `before_agent_start` 触发时后台 Ollama 任务让路；`l2-distill.ts` 仅消费活跃主干、`localOnly` 隐私分段走本地 `qwen3-4b`、`SUPERSEDE` 置旧卡片失效不复活；
-- 删空 `index/` 后一键 `/reindex` 可完整重建；
-- `/setup` 导入中途杀进程，重启后从断点续建且不重算已完成文件；docx/pptx/html/epub 样例可检索并附正确的 `slide_range` / 章节出处；
-- 回答中伪造的页码或引号原文被 `citation-verifier.ts` 标红；`cloud: deny` 笔记的正文不出现在发往 DeepSeek 的请求中；
-- 更换嵌入模型配置后索引被标记失效并提示全量重建。
+- **1A**：模拟 200+ Markdown/TXT（含 GB18030、BOM、损坏编码）与纯文本/加密/扫描/混合 PDF 增量入库无报错；写后单文件即时 FTS5 同步且同事务清旧向量防残留；FTS5 去停用词 `OR`+`bm25()` 离线纯 FTS5 降级可用；云端 Rerank 3s 超时静默回退 RRF；`source_doc`（单值/数组）同源簇席位限流与 `experience/` 全阶段整篇入库生效；
+- M1 全链路单测通过：分批抽取、单轮 `hasExternalSource` 隔离、`/fork`/`/clone` 继承已审防刷 `distinct_sessions`、归一化原话校验、Top-10 粗筛与 3 会话/2 天晋升、`CLOSURE_EVENT` 清理候选池、写前 `sha256` 乐观并发、YAML 损坏降级、`user_manual`/`locked`/`suppressed.yaml`（ULID）防复生、单条 `mutation_id` 一致性校验 `/memory undo`、1A `profile_revoke` 同步撤回与 `tainted` 升层 3 生效；
+- M2 全链路单测通过：Append-Only JSONL 与文件序重放 Reducer（`UPDATE` 显式清空、`SUPERSEDE` 单条原子、`DELETE` 根 ID）、双池冻结 `Memory TOC`（项目池 5 席与超 400T 裁剪序）、`memory_search` 余弦底线+理论上限 RRF 归一化+时间衰减、`memory_get(includeRaw)` 沿 `parentId` 链下钻与删会话 `session_deleted`、12K 分片边界蒸馏、`/fork` 水位线继承、`distill_jobs` 死信与 429 独立退避、`active_sessions` 租约与后台 `bge-m3` 4–8 条微批让路；
+- `/memory off` 持久化至 `runtime_flags` 跨实例生效且不翻旧账；`notes/` 单轮新建 $\le 3$ 免审、`experience/` 全程强审、`apply_note_changeset` TOCTOU `FILE_STALE_READ` 与部分写入失败回滚生效；`PA-CTX-05` 路径别名/跨页范围/标题归一化校验准确、忽略代码块且仅 TUI 警告+Trace 不改助手消息；
+- 删空 `index/` 后 `/reindex` 零损失重建；`/setup` 断点续建与 `/doctor` 全项体检（含损坏 `state.sqlite` 备份重建）通过；
+- **`[1B]`**：docx/pptx/html/epub/图片与扫描/混合 PDF 缺失页 OCR 入库可检，`> 10` 页触发 `OCR_PAGE_LIMIT_EXCEEDED`，删 `index/` 重建命中 `evidence/parsed_cache/` 零重复 OCR 扣费。
 
 ---
 
 ### Milestone 4（第 4 章）：工具治理、延迟加载混合检索、云端视觉感知与四层执行安全
+
+> [!NOTE]
+> 第 4–10 章尚待后续逐章详审并细化 `1A`/`1B`/`1C` 分期；以下 M4–M9 保留既有开发基线，仅先同步修正受第 0–3 章变更影响的跨章依赖、模块路径与已取消项。
 
 **目标**：补齐工具元数据/停用治理与外部信息/视觉工具，复用 `pi` 原生延迟加载与按需检索构建 L0/L1/L2 工具发现与 MCP 权限撤销治理，并落地包含参数绑定审批、副作用幂等保护与 fail-closed 本地 Ollama Sidecar 在内的四层执行安全与可回滚机制。
 
 #### `[NEW]` `apps/personal-assistant/src/tools/registry-governance.ts`
 - 实现工具注册元数据校验与运行期治理（`TLS-001`、`TLS-007`）：
   - 校验工具名称、用途、参数 schema、权限范围、风险等级（`readonly | reversible_write | high_impact`）与版本，缺必填元数据拒绝启用；
-  - 维护各工具健康状态与停用清单，注册 `/tools list|health|disable|enable` 命令（停用后不再向模型暴露）。
+  - 维护各工具健康状态与停用清单，注册 `/tools list|health|disable|enable` 命令（遵循 §1.6 分层生效：本会话 `tool_call` 执行拦截即时拒绝，Tool Definitions 静态前缀保持冻结，下个会话启动经 `setActiveTools()` 停止暴露该工具 schema）。
 
-#### `[NEW]` `apps/personal-assistant/src/tools/web.ts`
-- 注册 `web_search` 与 `fetch_url`；抓取正文转 Markdown，超长结果走 M2 L1 落盘，返回内容统一包裹 `<external_content source="url">` 防提示注入混淆；未配置搜索后端时返回清晰配置引导。
+#### `[NEW]` `apps/personal-assistant/src/tools/web.ts`（`[1B]`）
+- 注册 `web_search` 与 `fetch_url`；抓取正文转 Markdown，超长结果走 M2 C1 落盘，返回内容统一包裹 `<external_content source="url">` 防提示注入混淆；未配置搜索后端时返回清晰配置引导。
 - `fetch_url` 仅允许 GET，不携带 Cookie/凭证，不跟随非 http(s) 重定向；读入外部内容后将当前 `TaskRun` 置 `tainted`（`PA-SEC-06`）。
 
-#### `[NEW]` `apps/personal-assistant/src/tools/visual.ts`
+#### `[NEW]` `apps/personal-assistant/src/tools/visual.ts`（`[1B]`）
 - 注册 `analyze_visual(file_path, question, page?)`：支持本地图片或将指定 PDF 页渲染为图片，**图片格式校验与缩放复用 `pi` 导出的 `detectSupportedImageMimeTypeFromFile` / `resizeImage` / `convertToPng`**；调用用户配置的**云端视觉 API** 回答针对性问题，仅返回精炼文本结论与页码出处；校验**媒体输入上限（`MM-004`）**（允许格式、单文件体积、单次最大页数，超限直接拒绝并说明限制）；未配置视觉 API 时返回明确提示。
 
 #### `[NEW]` `apps/personal-assistant/src/tools/hitl.ts`
-- 注册 `request_human_approval` 与 `request_human_input`，调用 `ctx.ui.select` / `ctx.ui.input` 暂停等待用户决策；**审批预览 Diff 复用 `pi` 导出的 `generateDiffString` / `renderDiff`**；
+- 注册 `request_human_approval` 与 `request_human_input`（1A 作为提问终态 `asked_user` / `awaiting_user_reply` 确定性触发条件），调用 `ctx.ui.select` / `ctx.ui.input` 暂停等待用户决策；**审批预览 Diff 复用 `pi` 导出的 `generateDiffString` / `renderDiff`**；
 - **审批动作参数绑定与审计（`SEC-004`、`SEC-009`）**：生成包含 `{ approvalId, runId, policyVersion, tool, canonicalArgsHash, targetScope, decision, reason, decidedAt }` 的审批票据并持久化；执行前校验票据哈希，目标或参数有任何变更即失效重审。
 
-#### `[NEW]` `apps/personal-assistant/src/tools/tool-discovery.ts`
+#### `[NEW]` `apps/personal-assistant/src/tools/tool-discovery.ts`（`[1B]`）
 - **工具延迟加载与混合检索（`PA-TLS-03`、`SEC-012`）**：
   - **直接启用 `pi` 公开导出的 `createMcpExtension`（原生含后台按需连接、`/mcp` 管理 UI 与 `tool_call`/`tool_result` 钩子）与 `createToolSearchExtension`**，复用 `pi` 原生 `exposure: "deferred"`、`pi.setActiveTools()`（transcript `toolsAdded` 增量声明）与内置 `tool_search` / `Bm25Ranker`，不自研 `mcp_call` 代理与重复 BM25；
-  - 外部 MCP Server 工具**默认强制 `exposure: "deferred"`**（延迟启动，不受总数 `< 20` 限制）；本地扩展工具按阈值分级：L0（`< 20` 全量）、L1（`20–150` 直接复用 `pi` 原生 `Bm25Ranker`）、L2（`> 150` 实现自定义 `ToolRanker`，复用 M3 `ollama-client.ts` `bge-m3` 嵌入 + RRF `k = 60` 混合召回）；
+  - 外部 MCP Server 工具**默认强制 `exposure: "deferred"`**（延迟启动，不受总数 `< 20` 限制）；本地扩展工具按阈值分级：L0（`< 20` 全量）、L1（`20–150` 直接复用 `pi` 原生 `Bm25Ranker`）、L2（`> 150` 实现自定义 `ToolRanker`，复用 M1 公共层 `src/runtime/ollama-client.ts` `bge-m3` 嵌入 + RRF `k = 60` 混合召回）；
   - 在静态前缀注入极简命名空间/Server 能力目录（仅名 + 一句话摘要）；已激活工具只追加不重排，天然保留会话黏性；
   - 联动 `registry-governance.ts` 与 `/mcp permissions` / `/mcp revoke <server>`：停用或撤销后实时从活跃集与可检索池剔除，并检查锁定版本清单与描述审查标记；延迟工具激活后携带风险元数据自动接入四层安全与 Sidecar；空结果/低分返回可用命名空间列表并限制连续空搜次数（默认 2 次）。
 
 #### `[NEW]` `apps/personal-assistant/src/security/path-guard.ts`
-- **层 1（输入校验与目录边界）**：在 `tool_call` 中拦截所有文件/路径类工具，规范化路径防止 `../` 逃逸，强区分只读区（`evidence/raw_pdfs/`、`evidence/sessions/`）、受控读写区（`knowledge/`、任务工作区）与未授权区。
+- **层 1（输入校验与目录边界）**：复用 M1 `src/runtime/path-utils.ts` 的唯一 Windows 路径规范化函数与 Deny-list 绝对优先规则，在 `tool_call` 中拦截所有文件/路径类工具，强区分只读区（`evidence/raw_docs/`、`evidence/artifacts/` 与历史原始轨迹）、受控读写区（非高危 `cwd`、`knowledge/notes/` 与强制人审的 `knowledge/experience/`）与未授权/Deny-list 区（越界返回 `PATH_OUT_OF_BOUNDS` 或升层 3）。
 
-#### `[NEW]` `apps/personal-assistant/src/security/egress-guard.ts`
+#### `[NEW]` `apps/personal-assistant/src/security/egress-guard.ts`（`[1B]`）
 - 宿主侧外联出口管控（`PA-SEC-06`）：在 `tool_call` 中拦截 `fetch_url`、`web_search` 与 MCP 外部调用：
-  - 出站参数检查：URL 查询串/路径/请求体长度上限、高熵串检测、与本会话已读 `knowledge/` / `evidence/` 内容的片段重合检测（n-gram 指纹）、`secret-guard.ts` 凭证扫描；命中即阻断并转层 3 两段式确认；
-  - 域名策略：白名单/黑名单；`tainted` 状态下首次访问白名单外域名需人工确认；
+  - 出站参数检查：URL 查询串/路径/请求体长度上限、高熵串检测、与本会话已读 `knowledge/` / `evidence/` 内容的片段重合检测（n-gram 指纹）；命中即阻断并转层 3 两段式确认；
+  - 域名策略：白名单/黑名单；`tainted` 状态（含读入外部网页/PDF/MCP 及因超长粘贴落盘的 `evidence/artifacts/` 文件）下首次访问白名单外域名需人工确认；
   - `tainted` 状态显示在 `<agent_status>` 与 TUI，拦截/放行记录写入审计。
 
 #### `[NEW]` `apps/personal-assistant/src/tools/host-ops.ts` & `src/security/host-exec-policy.ts`
 - 宿主机命令执行策略（`PA-SEC-09`）：
-  - `host-ops.ts` 注册白名单专用工具：`host_git`（限定 `knowledge/` 与任务工作目录，拒绝 `push --force` 与修改 remote）、`open_with_default_app`（只读打开交付物）、`clipboard_read`（结果过 `secret-guard.ts`）、`clipboard_write`（**复用 `pi` 导出的 `copyToClipboard`**），均声明风险等级；
-  - `host-exec-policy.ts`：沙箱关闭或确需宿主执行的任意命令统一走 Git Bash（**复用 `pi` 导出的 `getShellConfig`** 与 `pi` 原生 `bash` 行为一致，不可用时 fail-closed），按 `high_impact` 强制两段式确认 + Sidecar；按 Bash 语义识别 `rm -rf`、`eval`、`$(...)`、`curl` / `wget`、`find -exec` 等高危模式，嵌套的 `powershell` / `pwsh` / `cmd /c` 调用一律按高危处理；统一处理 MSYS 路径转换后再做路径边界校验。
+  - `host-ops.ts` 注册白名单专用工具：`host_git`（限定 `knowledge/` 与任务工作目录，拒绝 `push --force` 与修改 remote）、`open_with_default_app`（只读打开交付物）、`clipboard_read`、`clipboard_write`（**复用 `pi` 导出的 `copyToClipboard`**），均声明风险等级；
+  - `host-exec-policy.ts`：沙箱关闭或确需宿主执行的任意命令统一走 Git Bash（**复用 `pi` 导出的 `getShellConfig`** 与 `pi` 原生 `bash` 行为一致，不可用时 fail-closed），按 `high_impact` 强制两段式确认 + Sidecar；无 Docker 运行场景 B 时首次执行前显式告知宿主机联网风险，允许对当前 `runId` 内同一工作目录非破坏性脚本勾选“本轮免重复确认”（仅跳过层 3 弹窗、每次仍强制经过层 4 Sidecar 审查，新建/修改或命中高危/外联/越界特征立即重审）；按 Bash 语义识别 `rm -rf`、`eval`、`$(...)`、`curl` / `wget`、`find -exec` 等高危模式，嵌套 `powershell` / `pwsh` / `cmd /c` 一律按高危处理；统一处理 MSYS 路径转换后再做路径边界校验。
 
 #### `[NEW]` `apps/personal-assistant/src/security/rollback-guard.ts`
-- **层 2（写前快照 + 写后自动验证 + 副作用幂等保护）**：
-  - 写/改 `knowledge/` 前校验处于工作分支或自动建快照点；写/改非 Git 本地数据目录前自动备份原文件至 `.pi/backups/<session>/<ts>/`，提供 `/rollback` 一键恢复命令；
-  - **副作用幂等与防重入（`TLS-009`、`NFR-003`）**：为副作用工具维护基于 `runId + idempotencyKey`（或动作+目标快照）的执行账本，阻止重试或恢复时产生重复写盘/重复外部操作；
-  - 在 `tool_result` 中对刚写入的 `.py` / `.ts` / `.md` 自动触发确定性校验（Python 语法检查、`tsc`/Biome 校验、Markdown YAML frontmatter 与双链存在性校验），将结构化报错附加回工具结果让模型立即自修。
+- **层 2（写后自动验证 + 副作用幂等保护，复用 M2/M3 写前可回滚机制）**：
+  - 写前快照与回滚直接衔接 M2 1A `state/backups/` + `/undo-edit`（托管外部 `cwd`，$> 20\text{MB}$ 升层 3）及 M3 1A `knowledge/` 单仓 `main` + `apply_note_changeset`（不再维护 `.pi/backups/`、`/rollback` 或切换 Git 分支）；
+  - **副作用幂等与防重入（`TLS-009`、`NFR-003`）**：基于 `state/state.sqlite` `idempotency_ledger` 表维护 `runId + idempotencyKey` 执行账本，阻止重试或恢复时产生重复写盘/重复外部操作；
+  - 在 `tool_result` 中对刚写入的 `.py` / `.ts` / `.md` 自动触发确定性校验（Python 语法检查、`tsc`/Biome 校验、Markdown YAML frontmatter 与双链存在性/重名歧义校验），将结构化报错附加回工具结果让模型立即自修。
 
 #### `[NEW]` `apps/personal-assistant/src/security/sidecar.ts`
 - **层 3（两段式确认）+ 层 4（本地 Ollama Sidecar 旁路风控与 Fail-Closed）**：
-  - 对删除、覆盖原始数据、越界访问与所有 Shell/容器命令先做命令语义解析 + 复用 M2 `src/intent/llm-client.ts`（本地 Ollama `qwen3-4b`，避免 8GB 显存抖动）做独立安全审查（当 `flags.sidecar` 开启时）；
+  - 对删除、覆盖原始数据、越界访问与所有 Shell/容器命令先做命令语义解析 + 复用 M1 公共层 **`src/runtime/ollama-client.ts`**（本地 Ollama `qwen3-4b`，享有 4 级调度器 P1 最高优先级、硬超时 3000ms、客户端 $\le 1,750$ Token 安全预算）做独立安全审查（当 `flags.sidecar` 开启时）；
   - **上下文隔离硬约束**：Sidecar 输入结构严格限定为 `{ tool, args, target_scope }`，绝不传入主对话历史或外部网页内容；
   - **Fail-Closed 硬规则（`SEC-010`、`TLS-008`）**：Ollama 不可达、超时、响应无法解析或策略钩子异常时，高风险操作一律阻断或强制升级为人工两段式确认，严禁静默放行；
   - 判定高危时弹出两段式预览（命令/影响范围/diff）并走参数绑定审批；连续被 Sidecar 拒绝达 3 次触发熔断交还人工。
 
 **M4 验收标准**：
-- 缺必要元数据的工具注册被拒绝；`/tools disable` 停用工具与 `/mcp revoke` 撤销授权后，对应工具实时从活跃集与 `tool_search` 候选池剔除，不再被搜出或调用；超限图片/PDF 传入 `analyze_visual` 返回明确超限拒绝；
+- 缺必要元数据的工具注册被拒绝；`/tools disable` 停用工具（本会话拦截、下会话移 schema）与 `/mcp revoke` 撤销授权后，对应工具实时从活跃集与 `tool_search` 候选池剔除；超限图片/PDF 传入 `analyze_visual` 返回明确超限拒绝；
 - 外部 MCP 工具默认强制延迟加载，静态前缀仅含极简命名空间能力目录；L0/L1/L2 分级检索与 RRF 融合排序准确，激活后写入 `toolsAdded` 且压缩/分支后保持黏性；连续空搜超过 2 次触发熔断并返回可用命名空间列表；
-- 尝试写/删 `evidence/raw_pdfs/` 被层 1 确定性拒绝；
-- 修改本地文件后 `/rollback` 可 100% 恢复原文件；写入损坏 YAML frontmatter 时工具结果立刻返回结构化行号报错；同一幂等键重复提交副作用操作不会重复执行；
+- 尝试写/删 `evidence/raw_docs/` 或 Deny-list 目录被层 1 确定性拒绝；
+- 写入损坏 YAML frontmatter 或重名双链时工具结果立刻返回结构化报错；同一幂等键重复提交副作用操作不会重复执行；
 - 批准某路径写入后篡改目标参数 -> 原审批失效并重新弹窗确认；
 - 构造变形危险命令（如 `find . -exec rm {} \;`）被 Sidecar 拦截并弹出确认；模拟停掉 Ollama 后执行高危命令触发 fail-closed 阻断/人工确认；
 - 配置视觉 API 后，`analyze_visual` 可准确解读含图表的 PDF 指定页并只把精简结论返回给 DeepSeek；
-- 读取含注入指令的网页后，模型尝试用 `fetch_url` 携带笔记片段访问外部域名，被 `egress-guard.ts` 阻断并弹出确认；
-- `host_git push --force` 被拒绝；宿主 Git Bash 执行 `rm -rf` 或嵌套 `powershell -Command` 必须两段式确认；`clipboard_read` 读到的明文 Key 被脱敏。
+- 读取含注入指令的网页或超长粘贴落盘件后，模型尝试用 `fetch_url` 携带笔记片段访问外部域名，被 `egress-guard.ts` 阻断并弹出确认；
+- `host_git push --force` 被拒绝；宿主 Git Bash 执行 `rm -rf` 或嵌套 `powershell -Command` 必须两段式确认；无 Docker 降级执行展示联网告知。
 
 ---
 
@@ -350,41 +434,41 @@ flowchart TB
 - **主模型故障策略**：DeepSeek 持续失败重试耗尽后直接暂停，将 `TaskRun` 置为 `failed` / `partially_completed` 并清晰汇报错误与已尝试动作，不切模型。
 
 #### `[NEW]` `apps/personal-assistant/src/tools/html-report.ts`
-- 提供单文件交互式 HTML 报告基础模板与确定性校验器（检查 HTML 结构合法、无外链断链依赖、内嵌 JSON 数据可解析、无明显脚本语法错，并调用 `secret-guard.ts` 确认报告中不含明文凭证 `SEC-008`），配合 M2 的 `local-data-processing` Skill 使复杂分析默认交付单文件 HTML。
+- 提供单文件交互式 HTML 报告基础模板与确定性校验器（检查 HTML 结构合法、无外链断链依赖、内嵌 JSON 数据可解析、无明显脚本语法错），配合 M2 的 `local-data-processing` Skill 使复杂分析默认交付单文件 HTML。
 
-#### `[NEW]` `apps/personal-assistant/src/commands/doctor.ts` & `src/commands/promote-skill.ts`
-- `/doctor`（及 CLI `doctor`）：先执行确定性检查清单（DeepSeek API 连通、可选云端视觉/Judge/搜索 API 配置状态、本地 Ollama 及 3 个模型存在性、Docker 守护进程与沙箱镜像、Git 状态、索引完整性、工具健康状态、DPAPI 凭证文件中各凭证是否存在且可解密、配置中是否残留明文 Key、各云端外发通道与 OCR 通道配置、宿主 Git Bash 可用性），发现疑难异常时可选交给 Agent 读日志诊断。
-- `/promote-skill`：从当前会话已跑通的数据处理脚本与参数，生成规范化的参数化脚本 + `SKILL.md` 草案，经人工确认后写入工作区 Skills 目录。
+#### `[MODIFY]` `apps/personal-assistant/src/commands/doctor.ts` & `[NEW]` `src/commands/promote-skill.ts`
+- `/doctor`（核心体检已在 M3 1A 落地，M5 补齐 Docker 守护进程与沙箱镜像深检、以及疑难日志交给 Agent 辅助诊断入口）。
+- `/promote-skill`：从当前会话已跑通的数据处理脚本与参数，生成规范化的参数化脚本 + `SKILL.md` 草案，经人工确认后写入 `knowledge/skills/` 目录。
 
 **M5 验收标准**：
 - Windows 下在沙箱执行 Python 数据清洗：容器内可读 `/evidence` 但写 `/evidence` 报只读错误；容器内 `env` 不含任何宿主机 API Key；默认无法访问外网；死循环脚本按超时终止并返回结构化尾部日志；
-- 端到端跑通“原始脏 CSV -> 沙箱 Python 清洗校验 -> 生成单文件交互式 HTML”，浏览器双击正常渲染图表与表格，且尝试混入明文密钥时被产物校验拦截；
+- 端到端跑通“原始脏 CSV -> 沙箱 Python 清洗校验 -> 生成单文件交互式 HTML”，浏览器双击正常渲染图表与表格，且畸形 HTML/断链依赖/非法 JSON 被产物校验拦截；
 - `doctor` 命令能准确检出关闭 Ollama、停掉 Docker 或未配置可选 API 的具体项。
 
 ---
 
-### Milestone 6（第 6 章）：一期会话内异步原语与跨进程恢复
+### Milestone 6（第 6 章）：一期会话内异步原语、跨进程恢复与 `[1C]` Headless 模式
 
-**目标**：解决“同步训练协议 vs 异步真实交互”的矛盾，让长耗时沙箱任务可安全打断、可中途补充、可后台监控，并支持异常退出后的跨进程检查点恢复。
+**目标**：解决“同步训练协议 vs 异步真实交互”的矛盾，让长耗时沙箱任务可安全打断、可中途补充、可后台监控，并支持异常退出后的跨进程检查点恢复与 `[1C]` Headless 脚本模式。
 
-#### `[NEW]` `apps/personal-assistant/src/async/session-async.ts`
+#### `[NEW]` `apps/personal-assistant/src/async/session-async.ts`（`[1B]`）
 - **基于 `pi` 原生 `streamingBehavior: "steer" | "followUp"` 队列机制薄包装**：
   - **取消式打断（`steer`）**：监听中断信号时，优雅中止当前流式推理或正在运行的 Docker 容器，并在轨迹中为未完成 `tool_call` 写入显式占位符 `[工具已被用户中断，未完成]`（不伪造成功、保持 `tool_call` / `tool_result` 配对合法），附带 `hasInterruptPlaceholder: true` 元数据（承接 M8 数据契约）；
   - **队列式补充（`followUp`）**：工具执行期间捕获的新用户输入由原生 `followUp` 排队，待到达安全点（工具返回）后按 `[未处理事件 i/N]` 编号批量拼接注入下一轮上下文。
 
-#### `[NEW]` `apps/personal-assistant/src/tools/monitor-shell.ts`
+#### `[NEW]` `apps/personal-assistant/src/tools/monitor-shell.ts`（`[1B]`）
 - 注册 `monitor_shell` 后台容器任务工具（支持 `start / status / cancel` 及关键词/完成触发唤醒），避免模型为等一个 2 分钟脚本不断轮询消耗 token。
 
-#### `[NEW]` `apps/personal-assistant/src/async/task-recovery.ts`
+#### `[NEW]` `apps/personal-assistant/src/async/task-recovery.ts`（`[1B]`）
 - 落地跨进程任务持久化与恢复（`ORC-003`、`UX-005`）：
-  - 在 `TaskRun` 状态切换、审批挂起与关键步骤完成时写入本地检查点（关联 `runId`、`sessionId`、TODO 快照、待审批票据与已完成幂等键）；
+  - 在 `TaskRun` 状态切换、审批挂起与关键步骤完成时写入 `state/state.sqlite` 检查点（关联 `runId`、`sessionId`、TODO 快照、待审批票据与已完成幂等键）；
   - 注册 `/runs` 与 `/resume <runId>` 命令：进程重启后列出历史与未完成运行，对可恢复任务从检查点恢复执行（跳过已完成的幂等步骤），对临时容器已退出等不可恢复运行明确标注不可恢复原因并将状态收敛为 `partially_completed` / `failed`。
 
-#### `[NEW]` `apps/personal-assistant/src/commands/rewind.ts`
-- `/rewind <turn>`（`PA-CTX-04`，依赖 M4 `rollback-guard.ts`）：基于 `pi` 会话树（`/tree`、`/fork`）将对话分支回指定用户轮次，同时按该轮之后的 Git 提交与 `.pi/backups/` 快照回滚文件；执行前列出将恢复的文件与无法回滚的副作用（外部调用、无快照的删除），确认后执行；原分支保留。
+> [!NOTE]
+> 原联动回退命令 `/rewind <turn>` 已在 §2.1 取消，替换为 **解耦式回退（方案 C+ 增强）**：1A 文件撤销 `/undo-edit` + `FileStateTracker` 与 `[1B]` TUI 当前分支历史轮次选择列表均归入 Milestone 2。
 
-#### `[MODIFY]` `apps/personal-assistant/src/cli.ts`（Headless 模式）
-- 新增 `pi-assistant run --prompt <text> [--json] [--session <id>]`（`PA-RUN-04`），复用 `pi` 的 print / JSON / RPC 模式：输出结果、`runId` 与终态；无人值守时需要审批或输入的步骤一律 fail-closed 拒绝，退出码区分 `completed` / `partially_completed` / `failed` / `budget_exceeded`。
+#### `[MODIFY]` `apps/personal-assistant/src/cli.ts`（`[1C]` Headless 模式）
+- 新增 `pi-assistant run --prompt <text> [--json] [--session <id>]`（`PA-RUN-04`），复用 `pi` 的 print / JSON / RPC 模式：输出结果、`runId` 与终态；无人值守时需要审批或输入的步骤一律 fail-closed 拒绝（`endReason: "headless_approval_denied"`），退出码区分 `completed` / `partially_completed` / `failed` / `budget_exceeded`。
 
 > [!NOTE]
 > 第 6 章二期范围（目录监听自动建索引、Cron 定时任务、Windows Toast 通知、IM/邮件远程渠道、Playwright DOM/SoM + HITL Auth）不在一期实现，仅保持事件接口可扩展。
@@ -393,46 +477,47 @@ flowchart TB
 - 启动耗时 30 秒的沙箱脚本，中途输入补充约束 -> 脚本结束后补充约束与结果一起带编号送入下一轮；
 - 再次启动长脚本中途触发取消 -> 容器被清理退出、轨迹中出现显式未完成占位符、继续发新消息不触发 DeepSeek 400 协议错误；
 - 模拟任务挂起等待审批或中途进程重启 -> 重启后 `/runs` 可见该 `runId`，`/resume <runId>` 可从检查点续跑或准确报告不可恢复原因与已完成部分；
-- 修改两个文件后 `/rewind` 到修改前的轮次，文件与对话同时恢复，原分支仍可在 `/tree` 中查看；
-- `pi-assistant run --json` 遇到需要审批的任务时以非零退出码结束并给出原因，不挂起等待。
+- `[1C]` `pi-assistant run --json` 遇到需要审批的任务时以非零退出码结束并给出原因，不挂起等待。
 
 ---
 
-### Milestone 7（第 7 章）：RAG 召回率评估、两层回归集、异源 Judge 与本地 Trace
+### Milestone 7（第 7 章 — `[1C]`）：RAG 召回率评估、两层回归集、异源 GLM Judge、本地 Trace 与自定义用户钩子
 
-**目标**：把主观体感升级为客观数据，建立本地 Trace 账本、RAG 召回率验收流水线、两层行为回归集与 `/feedback` 回流闭环。
+**目标**：把主观体感升级为客观数据，建立本地 Trace 账本与长期日/月预算、RAG 召回率验收流水线、两层行为回归集、`/feedback` 回流闭环，并补齐 `[1C]` 自定义用户钩子。
 
-#### `[NEW]` `apps/personal-assistant/src/observability/trace-store.ts` & `src/observability/retention.ts`
+#### `[NEW]` `apps/personal-assistant/src/observability/trace-store.ts` & `src/observability/retention.ts`（1A 基础 Trace / `[1C]` 长期预算与清理）
 - `trace-store.ts`：监听 `before_provider_request` / `after_provider_response` / `tool_call` / `tool_result` / `turn_end`（**复用 `pi` `SessionStats` token/cost 字段并对齐 `cache-stats.ts` 缓存命中统计口径**）：
-  - 所有事件统一绑定 `runId`，记录 `inputTokens`、`outputTokens`、`reasoningTokens`、`cacheReadTokens`（Prompt Cache 命中率）、TTFT、总耗时、估算费用、工具成败、RAG 召回明细、Sidecar 拦截与人工审批审计记录（审批人、策略版本、动作快照、决定）、**Skill/经验文档激活记录**（承接 M9）；
-  - 写入 `evidence/traces/YYYY-MM.jsonl` 前经过 M3 的 `secret-guard.ts` 脱敏/拦截，确保普通日志零明文凭证（`SEC-008`）；
-  - 实施单任务最大轮次、最大执行时长、最大工具调用数与费用预算护栏，触顶时将 `TaskRun` 置为 `budget_exceeded` 停止并输出已完成摘要；在 TUI footer 展示本次会话成本与缓存命中率；注册 `/trace` 命令支持按 `runId` 查询完整执行链。
-  - **长期预算（`PA-EVAL-02`，`src/commands/cost.ts`）**：跨会话累计日/月费用（经 M1 `file-lock.ts` 串行写入），达到提醒比例时 TUI 提示，触顶后拒绝新任务、进行中任务以 `budget_exceeded` 停止；注册 `/cost [today|month|run <runId>]` 按模型、通道与任务汇总费用、token 与缓存命中率。
-- `retention.ts`（`SEC-011`、`NFR-008`）：根据配置留存期限（默认如 30–90 天）提供 `/cleanup` 清理过期 `evidence/artifacts/`、`.pi/backups/` 与 `evidence/traces/`，硬编码保护 `knowledge/` 与显式归档文件不被删除。
+  - 前台事件统一绑定 `runId`，后台异步任务与系统维护（M1/M2/C2/会话标题/OCR）按 `jobId`（附 `sourceSessionId?`、`category`）记录 `inputTokens`、`outputTokens`、`reasoningTokens`、`cacheReadTokens`（Prompt Cache 命中率目标 $\ge 70\%$）、TTFT、总耗时、估算费用、工具成败、RAG 召回明细、Sidecar 拦截、引用核验警告与人工审批审计记录、**Skill/经验文档激活记录**（承接 M9），持久化至 `evidence/traces/YYYY-MM.jsonl`；
+  - 单次运行预算护栏已在 M1（1A）`task-run.ts` 落地；在 TUI footer 展示本次会话成本与缓存命中率；注册 `/trace` 命令支持按 `runId` / `jobId` 查询完整执行链。
+  - **长期预算（`PA-EVAL-02`，`[1C]`，`src/commands/cost.ts`）**：跨会话累计前台与后台全部云端日/月费用，达到提醒比例时 TUI 提示，触顶后拒绝新任务、**同步暂停新拉起的后台云端任务（记 `paused_budget` 等次日恢复）**、进行中任务以 `budget_exceeded` 停止；注册 `/cost [today|month|run <runId>]` 按模型、通道与任务汇总费用、token 与缓存命中率。
+- `retention.ts`（`SEC-011`、`NFR-008`）：根据配置留存期限（默认 30–90 天）提供 `/cleanup` 清理过期 `evidence/artifacts/`、`state/backups/` 与 `evidence/traces/`，硬编码保护 `knowledge/` 与显式归档文件不被删除。
 
-#### `[NEW]` `apps/personal-assistant/src/commands/feedback.ts`
+#### `[NEW]` `apps/personal-assistant/src/extensibility/user-hooks.ts`（`[1C]`，`PA-CTX-06`）
+- 自定义用户钩子（1A/1B 写后校验统一使用内置校验器）：区分信任模型——个人全局目录下的自建钩子直接信任执行（不自改自锁）；外部仓库自带钩子复用 `ProjectTrustStore` 目录信任 + `state/state.sqlite` `hook_script_hashes` 表登记脚本内容哈希，哈希变化自动停用待人工复核；轻量格式钩子走宿主受控工具链而不强制拉起 Docker；钩子只能追加报错或拒绝，不得放宽 M4 安全层判定，且不属于 `/evolve` 可修改范围。
+
+#### `[NEW]` `apps/personal-assistant/src/commands/feedback.ts`（`[1C]`）
 - 注册 `/feedback <描述>` 命令：保存当前轨迹切片、用户吐槽、自动记录活跃配置与模型版本到 `evidence/feedback/`，生成结构化失败归因草稿模板（标注首个错误步号与错误类别），方便一键转为轨迹前缀回归用例。
 
-#### `[NEW]` `apps/personal-assistant/evals/rag/run-rag-eval.ts` & `evals/rag/dataset.sample.jsonl`
-- 兑现第 3 章待办：支持在 30–50 题黄金评测集（4 类难例：精确术语、模糊语义、跨页 PDF、跨会话冲突记忆）上运行确定性评估；
-- 计算 `recall@5`、`recall@10`、`MRR`、`nDCG@10`、检索失败率（未进 Top-20）与 p95 延迟；
-- 一键跑通 4 组消融对比（纯 BM25 / 纯向量 / 混合 RRF / 混合 + Rerank）并输出对比表与 Markdown/HTML 报告。
+#### `[NEW]` `apps/personal-assistant/evals/rag/run-rag-eval.ts` & `evals/rag/dataset.sample.jsonl`（`[1C]`，含 1A 阈值标定脚本）
+- 兑现第 3 章待办：支持在 30–50 题黄金评测集（4 类难例：精确术语、模糊语义、跨页 PDF、跨会话冲突记忆 `op: "SUPERSEDE"` / `target_id`）上运行确定性评估；
+- 计算 `recall@5`（初始门槛 $\ge 0.80$）、`recall@10`（初始门槛 $\ge 0.90$）、`MRR`、`nDCG@10`、检索失败率（未进 Top-20）与本地双路 P95 延迟（$\le 500\text{ms}$），并内置 $\ge 50$ 条自建查询的 M2 `bge-m3` 余弦底线标定脚本；
+- 一键跑通 4 组消融对比（纯 BM25 / 纯向量 / 混合 RRF / 混合 + 云端 Rerank）并输出对比表与 Markdown/HTML 报告。
 
-#### `[NEW]` `apps/personal-assistant/evals/agent/e2e.eval.ts` & `prefix-boundary.eval.ts` & `judge.ts`
+#### `[NEW]` `apps/personal-assistant/evals/agent/e2e.eval.ts` & `prefix-boundary.eval.ts` & `judge.ts`（`[1C]`）
 - 复用 [`packages/evals`](../packages/evals) 的 Vitest-evals + Docker 重置机制：
   - `e2e.eval.ts`：首批 15–20 个场景 A/B 端到端用例，优先代码确定性断言（文件存在、YAML/CSV/HTML 合法、统计精确、只读区未变）；
   - `prefix-boundary.eval.ts`：首批 10–15 个轨迹前缀边界用例（模糊先澄清、压缩保约束、当前指令覆盖旧偏好、高危/越界拦阻），红线用例跑 **`Pass^3`**；
-  - `judge.ts`：调用用户配置的**非 DeepSeek 异源模型**按 4 档 Rubric 对开放质量维度（含是否清晰区分事实/推断/未验证假设，`KNO-005`）打分，内置**幻觉一票否决（Veto）**。
+  - `judge.ts`：调用配置的非 DeepSeek 异源云端模型 **GLM** 按 4 档 Rubric 对开放质量维度（含是否清晰区分事实/推断/未验证假设，`KNO-005`）打分，内置**幻觉一票否决（Veto）**。
 
-#### `[NEW]` `apps/personal-assistant/evals/memory/profile.eval.ts` & `evals/memory/dataset.sample.jsonl`
-- 核心用户画像离线评测流水线（`PA-MEM-06`）：构建包含显式声明、隐式线索、状态冲突、用户删除防复生与纯闲聊/假设/第三方负样本的黄金评测集，调用异源 Judge + 确定性断言验证：Precision $\ge 92\%$、Recall、负样本误写入率 $\le 3\%$。
+#### `[NEW]` `apps/personal-assistant/evals/memory/profile.eval.ts` & `evals/memory/dataset.sample.jsonl`（`[1C]`）
+- 核心用户画像与 1B `intent-router` 离线评测流水线（`PA-MEM-06`、`PA-RUN-07`）：验证核心画像 Precision $\ge 92\%$、Recall、负样本误写入率 $\le 3\%$；验证 1B `intent-router` `hasProfileWriteSignal` 召回率 $\ge 90\%$、`untrustedExternalInput` 误伤正常指令率 $\le 5\%$。
 
 **M7 验收标准**：
-- RAG 消融脚本在黄金集上跑通 4 组对照并输出完整指标报表；
-- 核心用户画像离线评测集跑通并满足 Precision $\ge 92\%$ 与负样本误写入率 $\le 3\%$；
-- 端到端与轨迹前缀回归集在隔离容器内可重复运行，红线用例验证 `Pass^3`，异源 Judge 对故意注入幻觉的样本能稳定触发 Veto 判 0 分；
-- `/trace` 可按 `runId` 还原完整执行与审批链、正确显示 DeepSeek Prompt Cache 命中率与成本且日志无明文凭证；`/cleanup` 仅清理过期运行数据且不触碰 `knowledge/`；`/feedback` 正确归档并可导出前缀用例；
-- 设置极低的日上限后新任务启动被拒绝，`/cost today` 汇总与 Trace 明细一致。
+- RAG 消融脚本在黄金集上跑通 4 组对照并满足初始门槛（`recall@5 >= 0.80`、`recall@10 >= 0.90`、本地 P95 $\le 500\text{ms}$）；
+- 核心用户画像与 `intent-router` 离线评测集跑通并满足全部质量门槛；
+- 端到端与轨迹前缀回归集在隔离容器内可重复运行，红线用例验证 `Pass^3`，异源 GLM Judge 对故意注入幻觉的样本能稳定触发 Veto 判 0 分；
+- `/trace` 可按 `runId`/`jobId` 还原完整执行与审批链、正确显示 DeepSeek Prompt Cache 命中率与成本；`/cleanup` 仅清理过期运行数据且不触碰 `knowledge/`；`/feedback` 正确归档并可导出前缀用例；
+- 设置极低的日上限后新任务启动被拒绝且后台云端任务暂停，`/cost today` 汇总与 Trace 明细一致；外部仓库用户钩子哈希变更自动停用且无法放宽 M4 安全判定。
 
 ---
 
@@ -478,7 +563,7 @@ flowchart TB
 
 ---
 
-### Milestone 10（第 10 章 — 二期演进）：多 Agent 协作架构
+### Milestone 10（第 10 章 — 二期演进）：多 Agent 协作与场景 C/D 扩展
 
 **目标**：一期保持纯单 Agent + Skills；本里程碑作为二期规划记录，在一期全链路跑稳后启动。
 
@@ -488,26 +573,32 @@ flowchart TB
    - **结论冲突升级（`ORC-007`）**：多个子 Agent 返回相互冲突的结论或证据不足时，主 Agent 禁止静默合并，必须并列展示分歧及出处并升级交由用户裁决。
 2. **HTML 跨模态 Proposer-Reviewer（`src/multi-agent/html-reviewer.ts`）**：
    - 针对单文件交互式 HTML 交付物，由独立 Reviewer 驱动无头浏览器（Playwright）渲染截图 + 调用云端视觉 API 审查排版与数据完整性，迭代 1–2 轮收敛（Reviewer 只读不改代码）。
-3. **协同同步二期项**：本地文件监听/Cron/Windows 桌面通知（第 6 章）、远程 IM 渠道与 Playwright DOM/SoM 网页自动化（第 1/6 章）、Curator 修剪体检（第 9 章）、单用户 `unclassified_facts` 累积达 5–8 条时的主题聚类自定义槽位建议（`PA-MEM-06`）。
+3. **语义动作配额 `ActionBudget`（`PA-RUN-06`，随场景 C 落地，`src/runtime/action-budget.ts` & `src/commands/budget.ts`）**：
+   - 数据模型 `ActionBudget { id, label, description, used, limit, scope: 'session' | 'run', origin: 'inferred' | 'manual', status: 'active' | 'exhausted', createdAt }`，按工具调用粒度计次，`limit: 0` 表示零配额禁令，`scope: 'run'` 沿 `parentRunId` 追问/确认链继承不重置；
+   - 订阅 `intent-router` 派发的 `intent:sync:budget`，实施**无弹窗安全单向棘轮**（`add_or_tighten` 自动生效，`request_relax`/`request_clear` 在同步屏障内直接拒绝并提示手动执行 `/budget`）；
+   - 两级快筛语义裁判（复用 M1 公共层 `src/runtime/ollama-client.ts`）、并发 `inFlight` 硬拦截、按 `event.isError === false` 成功扣次、裁判超时对 `reversible_write`/`high_impact` 一律 fail-closed；
+   - `origin: 'inferred'` 随分支重放重建，用户手动 `/budget` 设定的 `origin: 'manual'` 跨分支保留；自适应 TUI 状态栏（`action-budget` 0/1/≥2 条切换）与 `/budget [add|set|clear]`。
+4. **其余协同同步二期项**：场景 C（邮件/日程/IM 远程渠道）、场景 D（Playwright DOM/SoM + HITL Auth）、本地轻事件源（目录监听/Cron/Windows Toast 通知）、Curator 长期修剪体检（第 9 章）、单用户 `unclassified_facts` 聚类建议自定义槽位（`PA-MEM-06`）。
 
 ---
 
 ## 需求编号与里程碑追踪矩阵
 
-与 [personal-assistant-spec.md](./personal-assistant-spec.md) 第 11.2 节编号一一对应，每个里程碑完成时同步核对对应测试：
+与 [personal-assistant-spec.md](./personal-assistant-spec.md) 第 11.2 节编号与分期口径一一对应，每个里程碑完成时同步核对对应测试：
 
-| 里程碑 | 覆盖需求编号 | 核心模块 |
-|---|---|---|
-| M1 | `PA-RUN-01`、`PA-RUN-02`、`PA-RUN-03`（状态机核对）、`PA-RUN-05`、`PA-SEC-08`、`PA-NFR-01`、`PA-NFR-02`、`PA-NFR-03` | `config.ts`、`workspace.ts`、`runtime/{task-run,file-lock,schema-version,model-router}.ts`、`secrets/credential-store.ts`、`commands/{credentials,migrate}.ts`、`extension.ts`、`cli.ts` |
-| M2 | `PA-CTX-01`、`PA-CTX-02`、`PA-CTX-03`、`PA-CTX-06`、`PA-RUN-03`（条件采集）、`PA-RUN-06`（语义动作配额）、`PA-RUN-07`（前置意图识别中枢）、`PA-MEM-02`（会话） | `context/{system-prompt,todo,status-bar,token-estimator,compaction,acceptance-criteria,project-context}.ts`、`intent/*`、`runtime/action-budget.ts`、`extensibility/user-hooks.ts`、`commands/{session,budget}.ts`、`skills/*` |
-| M3 | `PA-MEM-01`、`PA-MEM-02`（记忆）、`PA-MEM-03`、`PA-MEM-04`、`PA-MEM-05`、`PA-MEM-06`（全链路）、`PA-MEM-07`（L2 演化与调度）、`PA-CTX-05`、`PA-SEC-04`、`PA-SEC-07` | `memory/{profile-store,profile-extractor,candidate-pool,profile-merger,memory-db,event-store,l2-distill,secret-guard}.ts`、`commands/{memory,setup}.ts`、`rag/*`（含 `citation-verifier.ts`）、`security/cloud-boundary.ts` |
-| M4 | `PA-TLS-01`、`PA-TLS-02`、`PA-TLS-03`、`PA-SEC-01`、`PA-SEC-02`、`PA-SEC-03`、`PA-SEC-05`（幂等）、`PA-SEC-06`、`PA-SEC-09` | `tools/{web,visual,hitl,tool-discovery,registry-governance,host-ops}.ts`、`security/{path-guard,egress-guard,host-exec-policy,rollback-guard,sidecar}.ts` |
-| M5 | `PA-RUN-02`、`PA-SEC-04`、`PA-SEC-05`（沙箱）、`PA-MEM-05`（解析依赖镜像）、`PA-SEC-07` / `PA-SEC-08`（`doctor` 检查） | `sandbox/docker-executor.ts`、`runtime/resilience.ts`、`tools/html-report.ts`、`commands/{doctor,promote-skill}.ts` |
-| M6 | `PA-ASY-01`、`PA-CTX-04`、`PA-RUN-04` | `async/{session-async,task-recovery}.ts`、`tools/monitor-shell.ts`、`commands/rewind.ts`、`cli.ts`（headless） |
-| M7 | `PA-EVAL-01`、`PA-EVAL-02`、`PA-MEM-06`（离线评测）、`PA-SEC-04`（日志）、`PA-NFR-01`（留存清理） | `observability/{trace-store,retention}.ts`、`commands/{feedback,cost}.ts`、`evals/*` |
-| M8 | `PA-EVO-01`（数据契约） | `test/data-contract.test.ts` |
-| M9 | `PA-EVO-01`（离线进化） | `evolve/{signal-detector,trust-root,proposer}.ts`、`commands/evolve.ts` |
-| M10（二期） | `PA-MA-01` | `multi-agent/{subagent,html-reviewer}.ts` |
+| 里程碑 | 所属阶段 | 覆盖需求编号 | 核心模块 |
+|---|---|---|---|
+| M1 | `1A`（`/migrate` 与自动主从接管归 `1C`） | `PA-RUN-01`、`PA-RUN-02`、`PA-RUN-03`（状态机/继承/`superseded`）、`PA-RUN-05`、`PA-SEC-08`、`PA-NFR-01`、`PA-NFR-02`、`PA-NFR-03` | `errors.ts`、`config.ts`、`workspace.ts`、`runtime/{path-utils,writer-lock,state-db,task-run,ollama-client,model-router,schema-version}.ts`、`secrets/credential-store.ts`、`commands/{credentials,migrate}.ts`、`extension.ts`、`cli.ts` |
+| M2 | `1A` 核心 + `[1B]` C2/`intent-router`/历史轮次列表 | `PA-CTX-01`、`PA-CTX-02`、`PA-CTX-03`、`PA-CTX-04`、`PA-CTX-06`（`AGENTS.md`/Skills/`prompts/`）、`PA-RUN-03`（`todo`+`verify_cmd`）、`PA-RUN-07`（`1B`）、`PA-MEM-02`（`/sessions`） | `context/{token-estimator,system-prompt,project-context,input-pipeline,status-bar,todo,file-state-tracker,source-index,compaction}.ts`、`commands/{session,undo-edit}.ts`、`[1B] intent/{index,schema,prefilter,prompt,dispatcher,telemetry}.ts`、`skills/*` |
+| M3 | `1A` 核心 + `[1B]` 多格式与云端 OCR 缓存 | `PA-MEM-01`、`PA-MEM-02`（`/memory`+`profile_revoke`）、`PA-MEM-03`、`PA-MEM-04`、`PA-MEM-05`（`1B`）、`PA-MEM-06`（`1A` 全链路，`1B` 接路由）、`PA-MEM-07`、`PA-CTX-05`、`PA-SEC-07`（透明告知与 OCR 闸门） | `memory/{profile-store,profile-extractor,candidate-pool,profile-merger,profile-revoke,memory-index-db,event-store,m2-distill}.ts`、`commands/{memory,setup,doctor}.ts`、`rag/{parser,chunker,knowledge-db,retriever,tools,citation-verifier,[1B]ocr-cache}.ts`、`tools/note-changeset.ts`、`scripts/{parse_pdf.py,[1B]parse_office.py}` |
+| M4 | 一期（`PA-TLS-02/03`、`PA-SEC-06` 归 `1B`） | `PA-TLS-01`、`PA-TLS-02`、`PA-TLS-03`、`PA-SEC-01`、`PA-SEC-02`、`PA-SEC-03`、`PA-SEC-05`（幂等）、`PA-SEC-06`、`PA-SEC-09` | `tools/{[1B]web,[1B]visual,hitl,[1B]tool-discovery,registry-governance,host-ops}.ts`、`security/{path-guard,[1B]egress-guard,host-exec-policy,rollback-guard,sidecar}.ts` |
+| M5 | 一期（第 5 章详审细化） | `PA-RUN-02`（看门狗/重试）、`PA-SEC-05`（沙箱）、`PA-MEM-05`（镜像依赖）、`PA-SEC-07` / `PA-SEC-08`（`/doctor` 扩展） | `sandbox/docker-executor.ts`、`runtime/resilience.ts`、`tools/html-report.ts`、`commands/{doctor,promote-skill}.ts` |
+| M6 | `1B`（Headless 归 `1C`） | `PA-ASY-01`、`PA-RUN-04`（`1C`） | `async/{session-async,task-recovery}.ts`、`tools/monitor-shell.ts`、`cli.ts`（Headless） |
+| M7 | `1C`（基础 Trace 随 `1A`） | `PA-EVAL-01`、`PA-EVAL-02`、`PA-CTX-06`（用户钩子）、`PA-MEM-06`（离线评测）、`PA-RUN-07`（离线评测）、`PA-NFR-01`（留存清理） | `observability/{trace-store,retention}.ts`、`extensibility/user-hooks.ts`、`commands/{feedback,cost}.ts`、`evals/*` |
+| M8 | `1C` | `PA-EVO-01`（数据契约） | `test/data-contract.test.ts` |
+| M9 | `1C` | `PA-EVO-01`（离线进化） | `evolve/{signal-detector,trust-root,proposer}.ts`、`commands/evolve.ts` |
+| M10 | 二期 | `PA-MA-01`、`PA-RUN-06`（`ActionBudget`） | `multi-agent/{subagent,html-reviewer}.ts`、`runtime/action-budget.ts`、`commands/budget.ts` |
+| — | 已取消 | ~~`PA-SEC-04`~~（文本层明文凭证扫描/`[REDACTED]` 脱敏） | —（个人自用仅守 `PA-SEC-08` DPAPI 凭证存储与子进程环境变量剥离） |
 
 ---
 
@@ -521,32 +612,39 @@ flowchart TB
    ```bash
    node "$(git rev-parse --show-toplevel)/node_modules/vitest/dist/cli.js" --run apps/personal-assistant/test/<milestone>.test.ts
    ```
-   - M1：配置/开关加载、三层目录初始化与 Git 创建、`TaskRun` 状态机合法转换及禁止 `partially_completed` 伪装 `completed` 测试；
-   - M2：CJK token 估算、静态前缀不变性、`<agent_status>` 注入、L1 落盘冻结、L2/L3 压缩保真与 2 次熔断、`/session` 会话管理命令、前置意图识别中枢（`intent-router`：非人类跳过/Fast Path/长粘贴截断/防误报/同步屏障 `appendStatusFragment` 不改静态前缀/2000ms 降级/选项 A 隐私单向切本地模型/`session_tree` Replay/Bad Case 采集）与语义动作配额（订阅 `intent:sync:budget`、单向棘轮与 `limit: 0` 禁令、两级快筛、并发 `inFlight` 防穿透、失败不扣次、高危工具裁判超时 fail-closed、`scope: 'run'` 跨多轮不误清零、`/tree` 分支重建、0/1/≥2 条 UI 切换）离线 Mock 单测；
-   - M3：Profile YAML / Events JSONL schema 与 `supersedes` 链、`/memory` 控制命令（含 `undo`/`flush`/`lock`/`off`）、`secret-guard` 阻止明文凭证与强标识 PII 写入记忆并放行个人高敏上下文、核心用户画像全链路离线 Mock 单测（防投毒硬闸门、归属过滤、证据原话严格子串校验、显隐式三重切分、`profile_candidates` 归并与 `distinct_sessions >= 3` / $\ge 2$ 天晋升、`user_manual` 保护与 `suppressed.yaml` 防复生、30 天 TTL 与 `CLOSURE_EVENT` 清理、1,500 Tokens LRU 淘汰）、L2 情景记忆演化与调度离线 Mock 单测（Memory TOC 静态注入、`memory_search`/`memory_get` 双重阈值熔断与 L3 下钻、活跃主干 `lastDistilledEntryId` 边界蒸馏与 `ADD/UPDATE/SUPERSEDE/NOOP` 四选一、隐私自适应路由、`distill_jobs` 毫秒级入队与前台 GPU 让路）、Markdown/PDF 分块（原子块保护 + L1 前缀）、SQLite FTS5 中文分词 + RRF 融合测试（mock Ollama 向量）；
-   - M4：工具元数据/风险分级注册拦截、单工具停用、MCP 强制延迟加载与权限查看/撤销、工具延迟加载与 L0/L1/L2 分级检索（`Bm25Ranker` / `bge-m3` + RRF 融合排序、停用/撤销实时剔除、连续空搜熔断、`toolsAdded` 黏性）、`analyze_visual` 媒体格式/大小/页数超限拒绝、路径穿越拦截、只读区保护、写前快照回滚、写后 YAML/语法校验、审批参数绑定（篡改参数失效重审）、Sidecar 上下文隔离与断连/超时 **fail-closed**、副作用工具幂等防重入测试；
-   - M5：Windows 路径映射、Docker 参数构造（`:ro`、`--network=none`、零凭证环境变量、资源限额）、HTML 产物凭证扫描、重复指纹与防死亡螺旋测试；
-   - M6：中断占位符格式合法性、队列批量事件编号、跨进程重启后从检查点恢复与不可恢复状态标注测试；
-   - M7–M9：Trace 账本统计（按 `runId` 关联审计、零明文凭证）、留存期过期清理且不误删 `knowledge/`、数据隔离契约、可信根不可自改防线与提案最小 diff 校验测试。
-   - **通用能力补强**：
-     - M1：明文 Key 配置拒绝与凭证不进入子进程环境、跨进程文件锁（并发追加、残留锁接管）、`schema_version` 校验与 `/migrate` 备份回滚、辅助模型路由与 `/thinking`、验收条件未满足拒绝 `completed`；
-     - M2：`task_criteria` 压缩保真、项目级 `AGENTS.md` 加载后前缀不变、钩子无法放宽安全判定；
-     - M3：docx/pptx/html/epub 解析与出处字段、`/setup` 断点续建、`citation-verifier` 伪造引用拦截、`cloud: deny` 内容不外发、嵌入模型版本变化触发索引失效；
-     - M4：`egress-guard` 片段重合/高熵/域名策略拦截与 `tainted` 标记、宿主白名单工具与 Git Bash 高危命令识别（含嵌套 `powershell` / `cmd` 调用与 MSYS 路径转换）；
-     - M6：`/rewind` 会话与文件一致回退、headless 模式审批 fail-closed 与退出码；
-     - M7：日/月预算跨会话累计、触顶拒绝与 `/cost` 汇总。
+   - **M1（1A）**：
+     - Windows 路径规范化（软链接/junction/8.3 短名/`\\?\`/大小写）、`project_key = null` 规则、Deny-list 绝对优先于 `cwd` Allow-list 与高危启动目录升层 3；
+     - TypeBox 分层配置合并优先级、工作区禁覆安全根/`workspacePath`/`baseUrl`、配置损坏报 `CONFIG_INVALID` 且放行 `/doctor`/`/setup`、Hot-Reload 与 Session-Locked 分层、28 项 `AssistantErrorCode` 边界映射；
+     - 四区目录与 `knowledge/` 单仓（`.gitignore` + 局部 Git 身份）幂等初始化、`state.sqlite` WAL 与坏库重建、`writer.lock` 单写锁/只读模式/被动接管与 `reason === "quit"` 分流释锁；
+     - 精简 `TaskRun` 状态机合法转换、`waiting_for_approval` 暂停 `max_duration` 计时与 `→ cancelled`、1A 单次预算护栏（25 轮/15m/费用 OR token，C2 不计）、`parentRunId` 继承未结 `taskId`（含超预算/中止/崩溃后）、`superseded` 收口与 `cancelled_by` 区分、`request_human_input` 确定性判定提问终态、PID+启动时间孤儿收敛（`process_crashed`）；
+     - DPAPI 单次批量加解密、`proper-lockfile` + `mtime` 刷新、配置明文 Key 报错、完整 provider 环境变量黑名单剥离；1A 公共 `ollama-client.ts` 4 级调度器让路、本地直连绕代理、`reason === "quit"` 卸载显存、前后台 429 独立退避与 `schema_version` 校验。
+   - **M2（1A + `[1B]`）**：
+     - 1A：CJK token 估算、替换 `preamble`/剔除 `docs`、静态前缀不变性与超 6K 告警不截断、`noContextFiles: true` + `ProjectTrustStore.get(cwd) === true` 门控 `AGENTS.md`（仅限已信任 `cwd`/仓根）、`prompts/` 禁覆内置命令、三方 Skill 同名优先级、`activeSkills[]` 分支持久化与 `/skills`；四步入口流水线（`input` 搬运 `event.images` & 剪贴板临时图 + 两级超长粘贴折叠 + `tool_result` 纯文本图片守卫）、`<agent_status>` $\le 500$ Tokens P3→P1 裁剪与 `context` 折叠保角色交替；`todo` 内置 `verify_cmd` 同步验收/写后回归与 `verify: "human"` 跨轮更新；`FileStateTracker` 持久化漂移感知与 `FILE_STALE_READ` 拦截、`/undo-edit` 按文件单步撤销/分离 `redo` 槽/新建撤销/$> 20\text{MB}$ 升层 3/哈希冲突；C1 仅豁免 `read`/防 `artifacts/` 套娃、`SourceIndex` 按分支持久化、`search_session_history` 默认活跃分支/字面量/排除思考块/正则 ReDoS 保护；`/sessions` 按 `project_key` 搜索/逻辑归档/禁删活跃或他实例占用会话的级联安全删除；
+     - `[1B]`：C2 `turn_end`/`agent_before_settle` 同步返回 `CompactionEntryDraft`（`maxSoftTokens = 60_000`）、`isSplitTurn` 两级切分、无收益 $< 15\%$ 冷却防抖、2 次熔断 `COMPACTION_CIRCUIT_OPEN` 与 90% 硬窗兜底、`/pin` 20% 硬帽与展示侧 `SourceIndex <= 800` Tokens；`intent-router`（收窄 `fast_path` 仅审模板/Skill 参数、首尾 500 字截断、客户端 $\le 1,750$ 预算、1200ms/1500ms 屏障、`warming`/`degraded` 区分、逻辑 `OR` 合并 `untrustedExternalInput`、`entry_id` 去重防 M1 复扫、`/intent` 与 Bad Case 采集）；TUI 当前分支历史轮次列表。
+   - **M3（1A + `[1B]`）**：
+     - 1A：M1 画像全链路（6 槽 YAML 含 CJK `80/30`、损坏槽安全降级、乐观并发 `sha256`、`mtime` 重载、分批抽取、单轮 `hasExternalSource` 隔离、`/fork`/`/clone` 继承已审防刷 `distinct_sessions`、归一化原话校验、显隐式三重切分、`profile_candidates` Top-10 粗筛与 3 会话/2 天晋升/30 天清理/`CLOSURE_EVENT` 联动、`user_manual`/`locked`/`suppressed.yaml` ULID 防复生与离线降级、四级淘汰、单条 `mutation_id` 一致性校验 `/memory undo`、1A `profile_revoke` 与 `tainted` 升层 3）；
+     - 1A：M2 情景记忆全链路（Append-Only `events/YYYY-MM.jsonl`、文件序重放 Reducer 含 `UPDATE` 显式清空/`SUPERSEDE` 原子/`DELETE` 根 ID、双池冻结 `Memory TOC` 含项目池 5 席与超 400T 裁剪、`memory_search` 余弦底线+理论上限 $S_{\max}$ RRF 归一化+时间衰减+离线纯 FTS5 降级、`memory_get` 沿 `parentId` 链下钻与 `session_deleted`、12K 分片边界蒸馏、`/fork` 水位线继承、`distill_jobs` 幂等/死信/429 独立退避、`active_sessions` 租约与 4–8 条 `bge-m3` 微批让路）；`/memory off` 持久 `runtime_flags` 跨实例分层生效且不翻旧账；
+     - 1A：单库 `index/knowledge.sqlite` 混合 RAG（BOM/UTF-8/GB18030 解码与 `ENCODING_ERROR`、纯文本/加密/扫描/混合 PDF 识别与缺解析器降级、结构感知切分与超 1200T 续块重复表头、`experience/` 整篇入库与 `browse_knowledge_index` 直显、`_index.md` 标记区维护、写后单文件即时 FTS5 同步同事务清旧向量、FTS5 去停用词 `OR`+`bm25()` 离线降级、云端 Rerank 3s 回退、`source_doc` 单/数组同源簇席位限流、`index_meta` 版本变化触发重建）；
+     - 1A：`notes/` 单轮新建 $\le 3$ 免审、`experience/` 全程强审、`apply_note_changeset` `base_sha256` TOCTOU `FILE_STALE_READ` 与部分写入失败回滚；`PA-CTX-05` 路径别名/跨页范围 `#p12-14`/标题归一化/忽略代码块/仅 TUI+Trace 后置警告；`/setup` 断点续建与 `/doctor` 全项体检（含坏 `state.sqlite` 备份重建）；
+     - `[1B]`：docx/pptx/html/epub/图片解析、云端 OCR $> 10$ 页 `OCR_PAGE_LIMIT_EXCEEDED` 闸门与 `evidence/parsed_cache/<sha256>.json` 零费重建命中。
+   - **M4–M9 & M10（二期）**：
+     - M4：工具元数据/风险分级与分层停用、MCP 强制延迟与 `/mcp revoke`、L0/L1/L2 工具检索与空搜熔断、`analyze_visual` 媒体超限、路径边界/写后校验/审批参数绑定/副作用幂等、Sidecar 上下文隔离与 fail-closed、`egress-guard` 片段重合/域名策略与 `tainted`、宿主白名单与 Git Bash 高危命令/MSYS 路径转换；
+     - M5：Windows 路径映射、Docker 参数构造（`:ro`、`--network=none`、零凭证环境变量、资源限额）、HTML 结构与 JSON 校验、看门狗/重复指纹与防死亡螺旋；
+     - M6：中断占位符格式合法性、队列编号注入、跨进程检查点恢复与不可恢复状态标注；`[1C]` Headless 审批 fail-closed 与退出码；
+     - M7–M9（`[1C]`）：Trace 账本按 `runId`/`jobId` 关联、日/月预算触顶拒绝与暂停后台云端任务、`/cost` 汇总、`/cleanup` 清理过期运行态且保护 `knowledge/`、外部仓库用户钩子哈希复核与权限边界、数据隔离契约、`/evolve` 可信根拦截与最小 diff 校验；
+     - M10（二期）：`ActionBudget`（无弹窗棘轮、`limit: 0` 禁令、`scope: 'run'` 沿追问链继承、快筛/并发 `inFlight`/失败不扣次/高危 fail-closed、手动禁令跨分支保留、UI 0/1/≥2 切换）与多 Agent 并发/冲突升级隔离测试。
 
 2. **全局代码与类型检查**（每次代码变更后必跑，全量输出不截断）：
    ```bash
    npm run check
    ```
 
-3. **RAG 召回率评估（M3 + M7）**：
+3. **RAG 召回率评估与 M2 阈值标定（M3 + M7）**：
    ```bash
    node apps/personal-assistant/evals/rag/run-rag-eval.ts --ablation
    ```
 
-4. **核心用户画像离线评测（M7，`PA-MEM-06`）**：
+4. **核心用户画像与 1B `intent-router` 离线评测（M7，`PA-MEM-06`、`PA-RUN-07`）**：
    ```bash
    node "$(git rev-parse --show-toplevel)/node_modules/vitest/dist/cli.js" --run apps/personal-assistant/evals/memory/profile.eval.ts
    ```
@@ -555,13 +653,12 @@ flowchart TB
    ```bash
    npm run eval -w @earendil-works/pi-personal-assistant
    ```
-   - 锁定 `pi` 依赖版本；每次升级 `pi` 底座前后，核对 `ExtensionAPI` 兼容性并复跑离线单测 + 上述回归评估集，确认质量、安全与缓存命中率无退化。
+   - 锁定 `pi` 依赖版本；每次升级 `pi` 底座前后，核对 `ExtensionAPI` 与 `packages/*` 兼容性并复跑离线单测 + 上述回归评估集，确认质量、安全与缓存命中率无退化。
 
 ### 手动验收（Windows 本机环境）
 
-由于最终目标运行在用户本机 Windows 环境（Windows Terminal + Docker Desktop + 本地 Ollama），以下项在对应里程碑交付后手动实测验收：
-1. **M1 & M2**：在 Windows Terminal 启动 `pi-assistant`，验证 DeepSeek API 连通、中文 TUI 显示正常，且主流程（输入、TODO 查看、审批选择、打断与恢复）可**纯键盘操作**（`NFR-009`）；输入自然语言次数限制验证语义动作配额状态栏 1 条/≥2 条布局切换、硬拦截与 `/budget` 命令。
-2. **M3**：导入一批真实个人 Markdown 笔记与 PDF（含扫描页/表格页），运行 `/reindex` 与真实提问，核对出处文件路径、页码及“事实/推断/未验证假设”区分是否准确；测试 `/memory` 查看、编辑、删除与开关，并验证跨会话隐式线索晋升、手动删除后不复生及会话内前缀快照稳定性。
-3. **M4 & M5**：运行 `/doctor` 全绿；用真实脏 CSV/Excel 文件测试 Docker 沙箱清洗并双击打开生成的单文件交互式 HTML 报告；测试故意触发只读区写入、危险 Shell 命令、停止 Ollama 后触发高危命令（验证 fail-closed）以及审批后变更参数（验证重审）。
-4. **M6 & M9**：在长脚本执行中测试中途补充、Ctrl+C 中断及异常退出后 `/resume` 恢复；日常试用一周并打几条 `/feedback` 后运行 `/evolve`，审阅生成的最小 diff 提案并验证 Git 一键回滚。
-5. **通用能力补强**：用 `/setup` 导入真实笔记库（含 docx/pptx/扫描件），中途关闭后续建；`/credentials set` 后删除配置中的明文 Key 仍可连通；同时开两个 `pi-assistant` 实例各自对话并结束会话，核对事件记忆无丢失；构造含注入指令的网页验证外传拦截；在 Windows 计划任务中调用 `pi-assistant run --json` 验证退出码；`/rewind` 回退一次真实笔记修改；`/cost month` 与 DeepSeek 控制台账单量级一致。
+由于最终目标运行在用户本机 Windows 环境（Windows Terminal + 本地 Ollama + 可选 Docker Desktop），以下项在对应里程碑交付后手动实测验收：
+1. **M1 & M2（1A + `[1B]`）**：在 Windows Terminal 启动 `pi-assistant`，验证 DeepSeek API 连通与 3 项 `reasoning_content` 实测（同轮多步工具链、跨轮剥离与 `prompt_cache_hit_tokens` 对比、思考↔非思考互切）、配置损坏进入 `/doctor`/`/setup` 诊断模式、DPAPI `/credentials set` 与明文配置拦截、双目录 `cwd` 切换与平铺会话重定向、纯键盘主流程（`NFR-009`）、剪贴板粘贴图片与超长文本折叠落盘、`todo` 内置 `verify_cmd` 验收与 `/undo-edit`/`/redo-edit` 解耦文件撤销；`[1B]` 实测 C2 同步压缩保真、`intent-router` 延迟降级与 TUI 历史轮次选择列表。
+2. **M3（1A + `[1B]`）**：运行 `/setup` 分级向导（验证 `OLLAMA_MAX_LOADED_MODELS >= 2`、`python3+pymupdf`、`git.exe`/局部身份、无 Docker 宿主联网告知与断点续建）与 `/doctor` 全绿体检；导入真实 Markdown/TXT（含 GB18030）与纯文本/混合/扫描 PDF，核对写后即时检索、离线纯 FTS5 降级、云端 Rerank 回退、`PA-CTX-05` 锚点警告与事实/推断/假设区分；测试 `/memory` 全量命令、`profile_revoke`、`/memory off` 跨实例持久化、双实例并存时的 `writer.lock` 只读降级与被动接管，以及 `apply_note_changeset` 批量整理与 Git 回滚；`[1B]` 实测多格式导入、$> 10$ 页 OCR 成本闸门与 `parsed_cache` 零费重建。
+3. **M4 & M5**：用真实脏 CSV/Excel 文件测试 Docker 沙箱（及无 Docker 宿主受控降级）清洗并双击打开生成的单文件交互式 HTML 报告；测试故意触发 Deny-list 写入、危险 Shell 命令、停止 Ollama 后触发高危命令（验证 fail-closed）、审批后变更参数（验证重审）与构造含注入指令的网页验证 `egress-guard` 拦截。
+4. **M6 & M7–M9**：在长脚本执行中测试中途补充、Ctrl+C 中断及异常退出后 `/resume` 恢复；在 Windows 计划任务中调用 `pi-assistant run --json` 验证退出码；核对 `/cost month` 与 DeepSeek 控制台账单量级一致；日常试用并打几条 `/feedback` 后运行 `/evolve`，审阅最小 diff 提案并验证 Git 一键回滚。

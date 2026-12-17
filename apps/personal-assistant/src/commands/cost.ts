@@ -259,7 +259,7 @@ export function attachCostCommand(
 		handler: async (args, ctx) => {
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			const sub = (parts[0] ?? "today").toLowerCase();
-			const budgetStatus = costLedger.checkBudget(runtime.config.budget);
+			const budgetStatus = costLedger.checkBudget(runtime.config.budgets);
 
 			if (sub === "run") {
 				const runId = parts[1];

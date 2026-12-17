@@ -94,7 +94,14 @@ describe("M9 Zero-LLM /evolve signal detector", () => {
 				sessionId: `s-${n}`,
 				description: "漏掉了 UTF-8-BOM 编码",
 				model: { provider: "deepseek", model: "deepseek-v4-pro", thinking: "high" },
-				features: { statusBar: true, l2MicroCompact: true, reranker: true, sidecar: true, dockerSandbox: true },
+				features: {
+					statusBar: true,
+					c1Offload: true,
+					c2Compaction: true,
+					reranker: true,
+					sidecar: true,
+					dockerSandbox: true,
+				},
 				firstErrorStep: 2,
 				errorCategory: "missed_constraint",
 				trajectorySlice: [],
@@ -366,7 +373,7 @@ describe("M9 End-to-end /evolve workflow: minimal diff Skill patch, Git merge/re
 		});
 
 		const activationStats = computeArtifactActivationStats(stateStore, traceStore);
-		const skillStat = activationStats.find((s) => s.path === "skills/local-data-processing/SKILL.md");
+		const skillStat = activationStats.find((s) => s.path.endsWith("skills/local-data-processing/SKILL.md"));
 		expect(skillStat?.activations).toBe(1);
 
 		// Re-running proposal generation after feedbacks were marked processed emits no duplicate feedback proposals.

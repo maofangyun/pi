@@ -35,6 +35,7 @@ export function cleanupExpiredRuntimeData(workspace: WorkspacePaths, options: Cl
 		artifactsDays: options.retention?.artifactsDays ?? DEFAULT_RETENTION_CONFIG.artifactsDays,
 		backupsDays: options.retention?.backupsDays ?? DEFAULT_RETENTION_CONFIG.backupsDays,
 		tracesDays: options.retention?.tracesDays ?? DEFAULT_RETENTION_CONFIG.tracesDays,
+		diskFreeWarnGb: options.retention?.diskFreeWarnGb ?? DEFAULT_RETENTION_CONFIG.diskFreeWarnGb,
 	};
 	const dryRun = Boolean(options.dryRun);
 	const nowMs = (options.now ?? new Date()).getTime();

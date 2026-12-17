@@ -1,68 +1,56 @@
-// Three-layer progressive compaction (L1 spill + L2 zero-LLM context_edit + L3 fidelity compaction)
-// with SourceIndex, Pin anchors, 2-failure circuit breaker, and lossless search_session_history tool.
+// Two-layer progressive compaction (1A C1 write-time spill + `[1B]` C2 task-aware structured summary),
+// branch-isolated `/pin` & `/unpin` (20% hard cap), low-yield <15% cooldown debounce, 2-failure circuit breaker,
+// and active-branch literal/ReDoS-safe `search_session_history` tool (PA-CTX-02).
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model, Usage } from "@earendil-works/pi-ai";
-import type {
-	CompactionResult,
-	ContextEditEntryDraft,
-	ExtensionAPI,
-	ProjectedSessionEntry,
-	SessionBeforeCompactEvent,
-	SessionEntry,
+import type { Api, Model, TextContent, Usage } from "@earendil-works/pi-ai";
+import {
+	type CompactionEntryDraft,
+	type CompactionResult,
+	type ExtensionAPI,
+	findCutPoint,
+	formatSize,
+	parseSessionEntries,
+	type SessionEntry,
+	sessionEntryToContextMessages,
+	truncateHead,
+	truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { AssistantRuntime } from "../extension.ts";
-import type { AcceptanceCriterion } from "../runtime/task-run.ts";
+import type { AssistantConfig } from "../config.ts";
+import { AssistantError } from "../errors.ts";
+import { isSubpathOrEqual, normalizeWindowsPath } from "../runtime/path-utils.ts";
+import { generateUlid } from "../runtime/ulid.ts";
+import type { WorkspacePaths } from "../workspace.ts";
+import type { ActiveSkillRecord } from "./project-context.ts";
+import { SOURCE_INDEX_CUSTOM_TYPE, type SourceIndexStore } from "./source-index.ts";
 import type { TodoItem, TodoStore } from "./todo.ts";
 import {
-	computeUsageRatio,
+	computeC2SoftThreshold,
 	estimateConversationTokens,
 	estimateTextTokens,
-	L2_COMPACT_THRESHOLD_RATIO,
-	L3_COMPACT_THRESHOLD_RATIO,
+	HARD_CONTEXT_WINDOW_RATIO,
 } from "./token-estimator.ts";
 
-export interface L1SpillResult {
-	artifactPath: string;
+export interface C1SpillResult {
+	spilled: boolean;
+	artifactPath?: string;
+	artifactRelPath?: string;
 	previewText: string;
 	bytes: number;
 	lineCount: number;
-	reusedFrozen: boolean;
-}
-
-export interface FailedCommandRecord {
-	tool: string;
-	summary: string;
-	exitCode?: number;
-}
-
-export interface SourceIndex {
-	readFiles: string[];
-	modifiedFiles: string[];
-	urls: string[];
-	pdfPages: string[];
-	artifacts: string[];
-	failedCommands: FailedCommandRecord[];
+	antiMatryoshkaBlocked?: boolean;
 }
 
 export interface PinnedAnchor {
-	id: string;
+	pinId: string;
+	kind: "text" | "entry";
 	entryId?: string;
-	text: string;
-	pinnedAt: string;
-}
-
-export interface FidelityCompactionDetails {
-	version: 1;
-	degraded: boolean;
-	degradedReason?: string;
-	sourceIndex: SourceIndex;
-	pinnedAnchors: PinnedAnchor[];
-	todos: TodoItem[];
-	acceptanceCriteria?: AcceptanceCriterion[];
+	content: string;
+	tokenEstimate: number;
+	createdAt: string;
 }
 
 export interface SessionHistoryHit {
@@ -70,67 +58,147 @@ export interface SessionHistoryHit {
 	role: string;
 	timestamp: string;
 	snippet: string;
-	matchedTerms: string[];
-	score: number;
+	onCurrentBranch: boolean;
 }
 
+// Keep L3SummaryRequest / L3SummarizerFn aliases so cli.ts / existing tests compile seamlessly
 export interface L3SummaryRequest {
 	messages: AgentMessage[];
-	model: Model<Api>;
-	reserveTokens: number;
-	apiKey: string | undefined;
-	headers?: Record<string, string>;
-	signal?: AbortSignal;
-	customInstructions: string;
+	turnPrefixMessages?: AgentMessage[];
+	isSplitTurn?: boolean;
+	model?: Model<Api>;
+	reserveTokens?: number;
+	apiKey?: string;
+	customInstructions?: string;
 	previousSummary?: string;
 	thinkingLevel?: ThinkingLevel;
+	signal?: AbortSignal;
 	sessionId?: string;
 }
 
-export type L3SummarizerFn = (request: L3SummaryRequest) => Promise<{ text: string; usage?: Usage }>;
+export type C2SummarizerFn = (request: L3SummaryRequest) => Promise<{ text: string; usage?: Usage }>;
+export type L3SummarizerFn = C2SummarizerFn;
 
-export interface AttachCompactionOptions {
-	summarizer?: L3SummarizerFn;
-	getAcceptanceCriteria?: () => AcceptanceCriterion[];
-}
+export const PINNED_ANCHORS_CUSTOM_TYPE = "pinned_anchors";
+export const C1_DEFAULT_MAX_BYTES = 8192;
+export const C1_DEFAULT_MAX_LINES = 200;
+export const MAX_CONSECUTIVE_C2_FAILURES = 2;
 
-/** L1 artifact spill thresholds (> 8KB or > 200 lines). */
-export const L1_MAX_BYTES = 8 * 1024;
-export const L1_MAX_LINES = 200;
-const L1_HEAD_LINES = 25;
-const L1_TAIL_LINES = 15;
+const ITEM_LIST_TOOLS = new Set(["search_knowledge", "memory_search", "search_session_history", "grep", "find", "ls"]);
 
-/** L2 zero-LLM batch folding constants. */
-export const L2_KEEP_RECENT_TURNS = 4;
-export const L2_FOLD_MIN_CHARS = 1200;
-const L2_FOLDED_PREFIX = "[L2 已折叠只读工具输出";
-
-const READ_ONLY_FOLDABLE_TOOLS = new Set([
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"bash",
-	"web_search",
-	"fetch_url",
-	"search_knowledge",
-	"search_memory",
-	"browse_knowledge_index",
-	"search_session_history",
-]);
-
-const PIN_ENTRY_TYPE = "assistant-pin-state";
-const MAX_CONSECUTIVE_COMPACTION_FAILURES = 2;
+// Detect nested quantifiers like `(a+)+`, `([a-z]*)*`, `(.+)+` that cause catastrophic backtracking (ReDoS)
+const REDOS_NESTED_QUANTIFIER_REGEX = /\([^()]*[+*?][^()]*\)[+*{]/;
 
 const SearchSessionHistoryParams = Type.Object({
-	query: Type.String({ description: "要在原始会话 JSONL 历史中检索的关键词或短语（支持中英文多词空格分隔）" }),
-	limit: Type.Optional(Type.Number({ description: "最多返回条数，默认 8，上限 20", minimum: 1, maximum: 20 })),
+	query: Type.String({ description: "检索关键词或正则模式（默认字面量匹配且仅在当前活跃分支检索）" }),
+	includeAllBranches: Type.Optional(
+		Type.Boolean({ description: "是否跨全部分支检索（默认 false，开启后非活跃分支结果会标注 [非当前分支]）" }),
+	),
+	regex: Type.Optional(
+		Type.Boolean({ description: "是否按正则表达式匹配（默认 false 字面量；开启时模式长度 <= 200 且做防 ReDoS 校验）" }),
+	),
+	limit: Type.Optional(Type.Integer({ description: "返回条数上限，默认 10，最大 30", minimum: 1, maximum: 30 })),
 });
 
 /**
- * L1 write-time spill: persist full oversized tool output to evidence/artifacts/<session>/<toolCallId>.txt
- * and freeze a deterministic head+tail preview so KV Cache prefix stays stable.
+ * 1A C1 Write-Time Spill + Frozen Preview (Section 2.4):
+ * - Exempts ONLY `read`!
+ * - Anti-Matryoshka Guard: when `bash` / `grep` / `powershell` targets `evidence/artifacts/`, NEVER spills a second artifact!
+ * - Structured search/list tools (`search_knowledge`, `grep`, etc.) truncate along complete item/line boundaries.
  */
+export function processC1ToolOutput(params: {
+	toolName: string;
+	toolCallId: string;
+	toolInput: Record<string, unknown>;
+	fullText: string;
+	workspaceRoot: string;
+	artifactsDir: string;
+	sessionId: string;
+	cwd: string;
+	maxBytes?: number;
+	maxLines?: number;
+}): C1SpillResult {
+	const bytes = Buffer.byteLength(params.fullText, "utf8");
+	const lines = params.fullText.split(/\r?\n/);
+	const maxBytes = params.maxBytes ?? C1_DEFAULT_MAX_BYTES;
+	const maxLines = params.maxLines ?? C1_DEFAULT_MAX_LINES;
+
+	// White-list: ONLY `read` is exempt from C1!
+	if (params.toolName === "read" || (bytes <= maxBytes && lines.length <= maxLines)) {
+		return {
+			spilled: false,
+			previewText: params.fullText,
+			bytes,
+			lineCount: lines.length,
+		};
+	}
+
+	// Anti-Matryoshka Guard: inspect if command/path targets `evidence/artifacts`
+	if (isTargetingArtifactsDir(params.toolName, params.toolInput, params.workspaceRoot, params.cwd)) {
+		const head = truncateHead(params.fullText, { maxBytes: Math.floor(maxBytes * 0.75), maxLines: 80 });
+		const preview = [
+			`[C1 防套娃截断: 检测到对 evidence/artifacts/ 执行 ${params.toolName} 产出超长输出 (${lines.length} 行, ${formatSize(bytes)})，禁止二次落盘新 artifact。请改用 read(path, offset, limit) 分段读取原文件]`,
+			head.content,
+		].join("\n");
+		return {
+			spilled: false,
+			previewText: preview,
+			bytes,
+			lineCount: lines.length,
+			antiMatryoshkaBlocked: true,
+		};
+	}
+
+	const safeSession = sanitizeSegment(params.sessionId);
+	const sessionArtDir = join(params.artifactsDir, safeSession);
+	mkdirSync(sessionArtDir, { recursive: true });
+
+	const safeCallId = sanitizeSegment(params.toolCallId || generateUlid("art"));
+	const fileName = `art-${safeCallId}.txt`;
+	const artifactPath = join(sessionArtDir, fileName);
+	const previewCachePath = join(sessionArtDir, `art-${safeCallId}.preview.txt`);
+	const artifactRelPath = `evidence/artifacts/${safeSession}/${fileName}`;
+
+	if (existsSync(artifactPath) && existsSync(previewCachePath)) {
+		return {
+			spilled: true,
+			artifactPath,
+			artifactRelPath,
+			previewText: readFileSync(previewCachePath, "utf8"),
+			bytes,
+			lineCount: lines.length,
+		};
+	}
+
+	writeFileSync(artifactPath, params.fullText, "utf8");
+
+	let previewText: string;
+	if (ITEM_LIST_TOOLS.has(params.toolName)) {
+		previewText = buildItemWiseFrozenPreview(params.toolName, artifactRelPath, params.fullText, bytes, lines.length, maxBytes);
+	} else {
+		const head = truncateHead(params.fullText, { maxBytes: 3072, maxLines: 30 });
+		const tail = truncateTail(params.fullText, { maxBytes: 2048, maxLines: 20 });
+		previewText = [
+			`[C1 已落盘冻结预览 | tool=${params.toolName} | 共 ${lines.length} 行, ${formatSize(bytes)} | 完整输出见: ${artifactRelPath}（按需用 read(offset, limit) 精读）]`,
+			"--- [头部预览] ---",
+			head.content,
+			"--- [中间已省略] ---",
+			tail.content,
+		].join("\n");
+	}
+
+	writeFileSync(previewCachePath, previewText, "utf8");
+	return {
+		spilled: true,
+		artifactPath,
+		artifactRelPath,
+		previewText,
+		bytes,
+		lineCount: lines.length,
+	};
+}
+
+/** Convenience wrapper used by `web.ts` to spill large external tool payloads to `evidence/artifacts/<session>/`. */
 export function spillLargeToolOutput(params: {
 	artifactsDir: string;
 	sessionId: string;
@@ -139,1040 +207,1083 @@ export function spillLargeToolOutput(params: {
 	fullText: string;
 	maxBytes?: number;
 	maxLines?: number;
-}): L1SpillResult | undefined {
-	const maxBytes = params.maxBytes ?? L1_MAX_BYTES;
-	const maxLines = params.maxLines ?? L1_MAX_LINES;
-	const bytes = Buffer.byteLength(params.fullText, "utf8");
-	const lines = params.fullText.split(/\r?\n/);
-
-	if (bytes <= maxBytes && lines.length <= maxLines) {
-		return undefined;
-	}
-
-	const sessionDir = join(params.artifactsDir, sanitizeSegment(params.sessionId));
-	mkdirSync(sessionDir, { recursive: true });
-
-	const safeId = sanitizeSegment(params.toolCallId);
-	const artifactPath = join(sessionDir, `${safeId}.txt`);
-	const previewCachePath = join(sessionDir, `${safeId}.preview.txt`);
-
-	if (existsSync(artifactPath) && existsSync(previewCachePath)) {
-		return {
-			artifactPath,
-			previewText: readFileSync(previewCachePath, "utf8"),
-			bytes,
-			lineCount: lines.length,
-			reusedFrozen: true,
-		};
-	}
-
-	if (!existsSync(artifactPath)) {
-		writeFileSync(artifactPath, params.fullText, "utf8");
-	}
-
-	const previewText = buildFrozenL1Preview(params.toolName, artifactPath, lines, bytes);
-	writeFileSync(previewCachePath, previewText, "utf8");
-
+}): { artifactPath: string; previewText: string } | null {
+	const wsRoot = join(params.artifactsDir, "..", "..");
+	const res = processC1ToolOutput({
+		toolName: params.toolName,
+		toolCallId: params.toolCallId,
+		toolInput: {},
+		fullText: params.fullText,
+		workspaceRoot: wsRoot,
+		artifactsDir: params.artifactsDir,
+		sessionId: params.sessionId,
+		cwd: wsRoot,
+		maxBytes: params.maxBytes,
+		maxLines: params.maxLines,
+	});
+	if (!res.spilled || !res.artifactPath) return null;
 	return {
-		artifactPath,
-		previewText,
-		bytes,
-		lineCount: lines.length,
-		reusedFrozen: false,
+		artifactPath: res.artifactPath,
+		previewText: res.previewText,
 	};
 }
 
-/**
- * L2 zero-LLM batch folding: emit context_edit drafts that replace stale read-only large tool results
- * older than the most recent N turns with a single-line artifact pointer.
- */
-export function planL2MicroCompactEdits(params: {
-	contextEntries: readonly ProjectedSessionEntry[];
-	artifactsDir: string;
-	sessionId: string;
-	pinnedEntryIds: ReadonlySet<string>;
-	keepRecentTurns?: number;
-	minChars?: number;
-}): { edits: ContextEditEntryDraft[]; savedTokens: number } {
-	const keepRecentTurns = params.keepRecentTurns ?? L2_KEEP_RECENT_TURNS;
-	const minChars = params.minChars ?? L2_FOLD_MIN_CHARS;
-
-	const turnBoundaryIndices: number[] = [];
-	for (let i = 0; i < params.contextEntries.length; i++) {
-		const entry = params.contextEntries[i];
-		if (entry.messages.some((msg) => msg.role === "user")) {
-			turnBoundaryIndices.push(i);
+function isTargetingArtifactsDir(
+	toolName: string,
+	input: Record<string, unknown>,
+	workspaceRoot: string,
+	cwd: string,
+): boolean {
+	if (toolName !== "bash" && toolName !== "powershell" && toolName !== "grep" && toolName !== "find" && toolName !== "ls") {
+		return false;
+	}
+	const normArtifacts = `${normalizeWindowsPath(workspaceRoot)}/evidence/artifacts`;
+	if (typeof input.path === "string" && input.path.trim()) {
+		const normPath = normalizeWindowsPath(input.path, cwd);
+		if (isSubpathOrEqual(normPath, normArtifacts)) return true;
+	}
+	if (typeof input.command === "string") {
+		const cmdNorm = input.command.replace(/\\/g, "/").toLowerCase();
+		if (cmdNorm.includes("evidence/artifacts") || cmdNorm.includes(normArtifacts)) {
+			return true;
 		}
 	}
-
-	if (turnBoundaryIndices.length <= keepRecentTurns) {
-		return { edits: [], savedTokens: 0 };
-	}
-
-	const cutoffIndex = turnBoundaryIndices[turnBoundaryIndices.length - keepRecentTurns];
-	const edits: ContextEditEntryDraft[] = [];
-	let savedTokens = 0;
-
-	for (let i = 0; i < cutoffIndex; i++) {
-		const projected = params.contextEntries[i];
-		const entryId = projected.sourceEntry.id;
-		if (params.pinnedEntryIds.has(entryId)) continue;
-		if (projected.sourceEntry.type !== "message") continue;
-		if (projected.messages.length !== 1) continue;
-
-		const msg = projected.messages[0];
-		if (msg.role !== "toolResult") continue;
-		if (msg.isError) continue;
-		if (!READ_ONLY_FOLDABLE_TOOLS.has(msg.toolName)) continue;
-
-		const fullText = extractTextContent(msg.content);
-		if (fullText.length < minChars) continue;
-		if (fullText.startsWith(L2_FOLDED_PREFIX)) continue;
-
-		const artifactPath =
-			extractArtifactPathFromText(fullText) ??
-			persistRawArtifact(params.artifactsDir, params.sessionId, msg.toolCallId, fullText);
-		const lineCount = fullText.split(/\r?\n/).length;
-		const bytes = Buffer.byteLength(fullText, "utf8");
-		const placeholder = `${L2_FOLDED_PREFIX} | tool=${msg.toolName} | lines=${lineCount} | bytes=${bytes} | 完整内容见: ${artifactPath.replace(/\\/g, "/")}]`;
-
-		const beforeTokens = estimateTextTokens(fullText);
-		const afterTokens = estimateTextTokens(placeholder);
-		if (beforeTokens <= afterTokens) continue;
-
-		savedTokens += beforeTokens - afterTokens;
-		edits.push({
-			type: "context_edit",
-			targetId: entryId,
-			replacement: {
-				content: [{ type: "text", text: placeholder }],
-			},
-		});
-	}
-
-	return { edits, savedTokens };
+	return false;
 }
 
-/** Persistent session-scoped store for uncompressible /pin anchors. */
-export class PinStore {
-	private readonly artifactsDir: string;
-	private sessionId: string;
-	private anchors: PinnedAnchor[] = [];
+function buildItemWiseFrozenPreview(
+	toolName: string,
+	artifactRelPath: string,
+	fullText: string,
+	totalBytes: number,
+	totalLines: number,
+	maxBytes: number,
+): string {
+	// Split on numbered result blocks `\n\n` or newline items without chopping a single item mid-line
+	const blocks = fullText.includes("\n\n") ? fullText.split(/\n{2,}/) : fullText.split(/\r?\n/);
+	const kept: string[] = [];
+	const sep = fullText.includes("\n\n") ? "\n\n" : "\n";
+	const budget = Math.max(1024, Math.floor(maxBytes * 0.65));
+	let usedBytes = 0;
 
-	constructor(artifactsDir: string, sessionId = "default") {
-		this.artifactsDir = artifactsDir;
-		this.sessionId = sanitizeSegment(sessionId);
+	for (const blk of blocks) {
+		const b = Buffer.byteLength(blk, "utf8");
+		if (kept.length > 0 && usedBytes + b > budget) {
+			break;
+		}
+		if (kept.length === 0 && b > budget) {
+			kept.push(truncateHead(blk, { maxBytes: budget, maxLines: 40 }).content);
+			break;
+		}
+		kept.push(blk);
+		usedBytes += b + 2;
 	}
 
-	/** Switch active session and reload persisted pinned anchors. */
-	loadSession(sessionId: string): PinnedAnchor[] {
-		this.sessionId = sanitizeSegment(sessionId);
-		const filePath = this.getStateFilePath();
-		if (!existsSync(filePath)) {
-			this.anchors = [];
-			return this.getAll();
+	return [
+		`[Top-${kept.length}/${blocks.length} 条完整结果预览，全量 ${formatSize(totalBytes)} (${totalLines} 行) 已落盘至 ${artifactRelPath}（tool=${toolName}）]`,
+		kept.join(sep),
+	].join("\n");
+}
+
+/**
+ * Branch-isolated `/pin` & `/unpin` store (`[1B]` Section 2.4):
+ * - Enforces hard addition cap `<= softThreshold * pinMaxRatio` (default `20%`)
+ * - Never silently drops existing pins if window shrinks later (`> 20%` warns, `> 50%` pauses auto-C2).
+ */
+export class PinStore {
+	private pins: PinnedAnchor[] = [];
+
+	reset(): void {
+		this.pins = [];
+	}
+
+	getAll(): PinnedAnchor[] {
+		return this.pins.map((p) => ({ ...p }));
+	}
+
+	getTotalTokens(): number {
+		let sum = 0;
+		for (const p of this.pins) sum += p.tokenEstimate;
+		return sum;
+	}
+
+	/** Add a text or entry pin while enforcing the 20% softThreshold hard cap! */
+	addPin(
+		input: { kind: "text" | "entry"; content: string; entryId?: string },
+		options: { softThresholdTokens: number; pinMaxRatio?: number; now?: Date },
+	): { ok: true; pin: PinnedAnchor; totalTokens: number } | { ok: false; reason: string } {
+		const text = input.content.trim();
+		if (!text) {
+			return { ok: false, reason: "钉住内容不能为空。" };
 		}
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-			this.anchors = Array.isArray(parsed) ? parsed.filter(isValidPinnedAnchor) : [];
-		} catch {
-			this.anchors = [];
+		const maxRatio = options.pinMaxRatio ?? 0.2;
+		const capTokens = Math.floor(options.softThresholdTokens * maxRatio);
+		const addTokens = estimateTextTokens(text);
+		const currentTokens = this.getTotalTokens();
+
+		if (currentTokens + addTokens > capTokens) {
+			return {
+				ok: false,
+				reason: `/pin 容量超限：当前已钉住 ${currentTokens} Tokens，新增需 ${addTokens} Tokens，超过压缩阈值 20% 硬上限（${capTokens} Tokens）。请先执行 /unpin 释放旧锚点。`,
+			};
 		}
+
+		if (input.entryId && this.pins.some((p) => p.entryId === input.entryId)) {
+			return { ok: false, reason: `历史消息节点 ${input.entryId} 已在钉住列表中。` };
+		}
+
+		const pin: PinnedAnchor = {
+			pinId: generateUlid("pin"),
+			kind: input.kind,
+			...(input.entryId ? { entryId: input.entryId } : {}),
+			content: text,
+			tokenEstimate: addTokens,
+			createdAt: (options.now ?? new Date()).toISOString(),
+		};
+		this.pins.push(pin);
+		return { ok: true, pin, totalTokens: currentTokens + addTokens };
+	}
+
+	removePin(idOrIndex: string): PinnedAnchor | undefined {
+		const trimmed = idOrIndex.trim();
+		let idx = this.pins.findIndex((p) => p.pinId === trimmed || p.entryId === trimmed);
+		if (idx < 0 && /^\d+$/.test(trimmed)) {
+			const oneBased = Number.parseInt(trimmed, 10) - 1;
+			if (oneBased >= 0 && oneBased < this.pins.length) {
+				idx = oneBased;
+			}
+		}
+		if (idx < 0) return undefined;
+		const [removed] = this.pins.splice(idx, 1);
+		return removed;
+	}
+
+	/** Check pin budget health against current `softThresholdTokens` (in case model/window changed mid-session). */
+	evaluatePinRatioStatus(softThresholdTokens: number, pinMaxRatio = 0.2): "ok" | "warn_over_20pct" | "pause_over_50pct" {
+		if (softThresholdTokens <= 0) return "ok";
+		const total = this.getTotalTokens();
+		if (total > Math.floor(softThresholdTokens * 0.5)) {
+			return "pause_over_50pct";
+		}
+		if (total > Math.floor(softThresholdTokens * pinMaxRatio)) {
+			return "warn_over_20pct";
+		}
+		return "ok";
+	}
+
+	replayFromBranch(branchEntries: readonly SessionEntry[]): PinnedAnchor[] {
+		let latest: PinnedAnchor[] = [];
+		for (const entry of branchEntries) {
+			if (
+				entry.type === "custom" &&
+				(entry.customType === PINNED_ANCHORS_CUSTOM_TYPE || entry.customType === "assistant-pin-state")
+			) {
+				const data = entry.data as { pins?: unknown } | undefined;
+				if (Array.isArray(data?.pins)) {
+					latest = data.pins
+						.filter(
+							(x): x is PinnedAnchor =>
+								typeof x === "object" &&
+								x !== null &&
+								typeof (x as PinnedAnchor).content === "string",
+						)
+						.map((p) => ({
+							pinId: typeof p.pinId === "string" ? p.pinId : generateUlid("pin"),
+							kind: p.kind === "entry" ? "entry" : "text",
+							...(typeof p.entryId === "string" ? { entryId: p.entryId } : {}),
+							content: p.content,
+							tokenEstimate:
+								typeof p.tokenEstimate === "number" ? p.tokenEstimate : estimateTextTokens(p.content),
+							createdAt: typeof p.createdAt === "string" ? p.createdAt : "",
+						}));
+				}
+			}
+		}
+		this.pins = latest;
 		return this.getAll();
 	}
-
-	/** Pin a verbatim anchor (either referencing a session entryId or a standalone hard constraint). */
-	add(text: string, entryId?: string, now = new Date()): PinnedAnchor {
-		const trimmed = text.trim();
-		if (entryId) {
-			const existing = this.anchors.find((anchor) => anchor.entryId === entryId);
-			if (existing) return { ...existing };
-		}
-		const anchor: PinnedAnchor = {
-			id: `pin-${this.anchors.length + 1}`,
-			entryId,
-			text: trimmed,
-			pinnedAt: now.toISOString(),
-		};
-		this.anchors.push(anchor);
-		this.persist();
-		return { ...anchor };
-	}
-
-	/** Remove a pinned anchor by pin ID. */
-	remove(id: string): boolean {
-		const index = this.anchors.findIndex((anchor) => anchor.id === id);
-		if (index === -1) return false;
-		this.anchors.splice(index, 1);
-		this.persist();
-		return true;
-	}
-
-	/** Return a copy of all pinned anchors. */
-	getAll(): PinnedAnchor[] {
-		return this.anchors.map((anchor) => ({ ...anchor }));
-	}
-
-	/** Return a set of pinned session entry IDs (excluded from L2 folding). */
-	getPinnedEntryIds(): Set<string> {
-		const ids = new Set<string>();
-		for (const anchor of this.anchors) {
-			if (anchor.entryId) ids.add(anchor.entryId);
-		}
-		return ids;
-	}
-
-	/** Path to persisted pins JSON for the active session. */
-	getStateFilePath(): string {
-		return join(this.artifactsDir, this.sessionId, "pins.json");
-	}
-
-	private persist(): void {
-		const dir = join(this.artifactsDir, this.sessionId);
-		mkdirSync(dir, { recursive: true });
-		writeFileSync(this.getStateFilePath(), JSON.stringify(this.anchors, null, 2), "utf8");
-	}
 }
 
-/** Circuit breaker that trips after 2 consecutive L3 compaction failures to prevent infinite retry loops. */
+/**
+ * 2-failure circuit breaker + low-yield `< 15%` cooldown debounce for `[1B]` C2 automatic compaction (Section 2.4).
+ */
 export class CompactionCircuitBreaker {
-	private readonly maxFailures: number;
 	private consecutiveFailures = 0;
-	private lastFailureReason: string | undefined;
+	private cooldownBaselineTokens: number | null = null;
+	private cooldownUnlockDeltaTokens = 0;
 
-	constructor(maxFailures = MAX_CONSECUTIVE_COMPACTION_FAILURES) {
-		this.maxFailures = maxFailures;
-	}
-
-	/** Record a successful compaction and reset failure count. */
-	recordSuccess(): void {
+	recordSuccess(tokensBefore: number, tokensAfter: number, softThresholdTokens: number, hardWindowTokens: number): {
+		enteredCooldown: boolean;
+		freedRatio: number;
+	} {
 		this.consecutiveFailures = 0;
-		this.lastFailureReason = undefined;
+		const freed = Math.max(0, tokensBefore - tokensAfter);
+		const freedRatio = tokensBefore > 0 ? freed / tokensBefore : 1;
+
+		// Low-yield < 15% and still above softThreshold (while safely below 90% hard window) -> enter cooldown!
+		if (freedRatio < 0.15 && tokensAfter >= softThresholdTokens && tokensAfter < hardWindowTokens) {
+			this.cooldownBaselineTokens = tokensAfter;
+			this.cooldownUnlockDeltaTokens = Math.max(4000, Math.floor(softThresholdTokens * 0.15));
+			return { enteredCooldown: true, freedRatio };
+		}
+
+		this.cooldownBaselineTokens = null;
+		this.cooldownUnlockDeltaTokens = 0;
+		return { enteredCooldown: false, freedRatio };
 	}
 
-	/** Record a compaction failure; returns true if the breaker is now tripped. */
-	recordFailure(reason: string): boolean {
+	recordFailure(): { circuitOpen: boolean; failures: number } {
 		this.consecutiveFailures += 1;
-		this.lastFailureReason = reason;
-		return this.isTripped();
+		return {
+			circuitOpen: this.isOpen(),
+			failures: this.consecutiveFailures,
+		};
 	}
 
-	/** Whether consecutive failures reached the circuit breaker threshold. */
-	isTripped(): boolean {
-		return this.consecutiveFailures >= this.maxFailures;
+	isOpen(): boolean {
+		return this.consecutiveFailures >= MAX_CONSECUTIVE_C2_FAILURES;
 	}
 
-	/** Number of consecutive failures recorded so far. */
-	getConsecutiveFailures(): number {
+	getFailureCount(): number {
 		return this.consecutiveFailures;
 	}
 
-	/** Most recent failure message, if any. */
-	getLastFailureReason(): string | undefined {
-		return this.lastFailureReason;
+	isCoolingDown(currentTokens: number, hardWindowTokens: number): boolean {
+		if (currentTokens >= hardWindowTokens) {
+			return false;
+		}
+		if (this.cooldownBaselineTokens === null) {
+			return false;
+		}
+		if (currentTokens - this.cooldownBaselineTokens >= this.cooldownUnlockDeltaTokens) {
+			this.cooldownBaselineTokens = null;
+			this.cooldownUnlockDeltaTokens = 0;
+			return false;
+		}
+		return true;
 	}
 
-	/** Reset breaker state (e.g. on new session or manual reset). */
 	reset(): void {
 		this.consecutiveFailures = 0;
-		this.lastFailureReason = undefined;
+		this.cooldownBaselineTokens = null;
+		this.cooldownUnlockDeltaTokens = 0;
 	}
 }
 
 /**
- * Deterministically collect SourceIndex provenance from session entries and messages
- * without passing paths, URLs, PDF pages, or failure logs through LLM rewriting.
+ * Deterministic active-branch / all-branch `search_session_history` implementation:
+ * - Defaults to active branch ONLY (`branchEntries`)
+ * - Defaults to literal case-insensitive match and EXCLUDES `reasoning_content` / `thinking` blocks!
+ * - `regex: true` enforces pattern length `<= 200`, blocks nested ReDoS quantifiers, and enforces time budget.
  */
-export function extractSourceIndex(
-	branchEntries: readonly SessionEntry[],
-	messages: readonly AgentMessage[],
-): SourceIndex {
-	const readFiles = new Set<string>();
-	const modifiedFiles = new Set<string>();
-	const urls = new Set<string>();
-	const pdfPages = new Set<string>();
-	const artifacts = new Set<string>();
-	const failedCommands: FailedCommandRecord[] = [];
-	const seenFailed = new Set<string>();
+export function searchSessionHistoryEntries(options: {
+	activeBranchEntries: readonly SessionEntry[];
+	allSessionEntries?: readonly SessionEntry[];
+	query: string;
+	includeAllBranches?: boolean;
+	regex?: boolean;
+	limit?: number;
+}): SessionHistoryHit[] {
+	const rawQuery = options.query.trim();
+	if (!rawQuery) return [];
+	const limit = Math.min(30, Math.max(1, options.limit ?? 10));
 
-	const recordFailure = (tool: string, summary: string, exitCode?: number) => {
-		const clean = summary.replace(/\s+/g, " ").trim().slice(0, 160);
-		const key = `${tool}|${exitCode ?? ""}|${clean}`;
-		if (seenFailed.has(key)) return;
-		seenFailed.add(key);
-		failedCommands.push({ tool, summary: clean, exitCode });
-	};
+	let matcher: (haystack: string) => boolean;
+	if (options.regex) {
+		if (rawQuery.length > 200) {
+			throw new AssistantError("TOOL_EXECUTION_ERROR", "正则表达式长度不能超过 200 字符（防 ReDoS 保护）。");
+		}
+		if (REDOS_NESTED_QUANTIFIER_REGEX.test(rawQuery)) {
+			throw new AssistantError("TOOL_EXECUTION_ERROR", "正则表达式包含高风险嵌套量词，已被防 ReDoS 规则拦截。");
+		}
+		let compiled: RegExp;
+		try {
+			compiled = new RegExp(rawQuery, "i");
+		} catch (error) {
+			throw new AssistantError(
+				"TOOL_EXECUTION_ERROR",
+				`正则表达式语法错误：${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		matcher = (haystack: string) => compiled.test(haystack);
+	} else {
+		const needle = rawQuery.toLowerCase();
+		matcher = (haystack: string) => haystack.toLowerCase().includes(needle);
+	}
 
-	// Merge previous compaction's deterministic SourceIndex first.
-	for (const entry of branchEntries) {
-		if (entry.type === "compaction" && isFidelityDetails(entry.details)) {
-			const prev = entry.details.sourceIndex;
-			for (const p of prev.readFiles) readFiles.add(p);
-			for (const p of prev.modifiedFiles) modifiedFiles.add(p);
-			for (const u of prev.urls) urls.add(u);
-			for (const p of prev.pdfPages) pdfPages.add(p);
-			for (const a of prev.artifacts) artifacts.add(a);
-			for (const f of prev.failedCommands) recordFailure(f.tool, f.summary, f.exitCode);
+	const activeBranchIds = new Set(options.activeBranchEntries.map((e) => e.id));
+	const pool =
+		options.includeAllBranches && options.allSessionEntries
+			? options.allSessionEntries
+			: options.activeBranchEntries;
+
+	const hits: SessionHistoryHit[] = [];
+	const deadlineMs = Date.now() + 250; // Hard 250ms ReDoS / scan guard
+
+	// Search newest-first so most relevant recent history surfaces first
+	for (let i = pool.length - 1; i >= 0 && hits.length < limit; i--) {
+		if (Date.now() > deadlineMs) {
+			throw new AssistantError("TOOL_EXECUTION_ERROR", "会话历史正则检索超时（防 ReDoS 保护已中止扫描），请改用字面量查询。");
+		}
+		const entry = pool[i];
+		if (!entry || entry.type !== "message") continue;
+		const msg = entry.message;
+
+		// Extract visible text ONLY (strictly excluding `thinking` / `reasoning_content`!)
+		const visibleText = extractVisibleNonThinkingText(msg);
+		if (!visibleText) continue;
+
+		if (matcher(visibleText)) {
+			const onCurrentBranch = activeBranchIds.has(entry.id);
+			hits.push({
+				entryId: entry.id,
+				role: msg.role,
+				timestamp: entry.timestamp,
+				snippet: buildMatchSnippet(visibleText, rawQuery, options.regex ?? false),
+				onCurrentBranch,
+			});
 		}
 	}
 
-	const allMessages: AgentMessage[] = [...messages];
-	for (const entry of branchEntries) {
-		if (entry.type === "message") {
-			allMessages.push(entry.message);
-		}
-	}
-
-	const toolInputById = new Map<string, { name: string; args: Record<string, unknown> }>();
-
-	for (const msg of allMessages) {
-		if (msg.role === "assistant") {
-			for (const block of msg.content) {
-				if (block.type !== "toolCall") continue;
-				const args = isPlainRecord(block.arguments) ? block.arguments : {};
-				toolInputById.set(block.id, { name: block.name, args });
-				collectProvenanceFromToolCall(block.name, args, readFiles, modifiedFiles, urls, pdfPages);
-			}
-		} else if (msg.role === "toolResult") {
-			const text = extractTextContent(msg.content);
-			collectProvenanceFromText(text, urls, pdfPages, artifacts);
-			if (msg.isError) {
-				const call = toolInputById.get(msg.toolCallId);
-				const cmdHint =
-					call && typeof call.args.command === "string"
-						? `${call.args.command} -> ${text}`
-						: text || "tool returned error";
-				const exitCode = extractExitCode(text);
-				recordFailure(msg.toolName, cmdHint, exitCode);
-			}
-		}
-	}
-
-	return {
-		readFiles: [...readFiles].sort((a, b) => a.localeCompare(b)),
-		modifiedFiles: [...modifiedFiles].sort((a, b) => a.localeCompare(b)),
-		urls: [...urls].sort((a, b) => a.localeCompare(b)),
-		pdfPages: [...pdfPages].sort((a, b) => a.localeCompare(b)),
-		artifacts: [...artifacts].sort((a, b) => a.localeCompare(b)),
-		failedCommands,
-	};
+	return hits;
 }
 
-/** Build task-aware L3 compaction instructions injecting active TODOs and pinned constraints. */
-export function buildL3CompactionInstructions(params: {
-	todos: readonly TodoItem[];
-	pinnedAnchors: readonly PinnedAnchor[];
-	customInstructions?: string;
-}): string {
-	const parts: string[] = [
-		"请生成面向个人智能体助理的结构化对话压缩摘要，严格包含以下 5 个章节：",
-		"## Goal（当前核心目标）",
-		"## Constraints（不可违背的硬约束与用户偏好覆盖项）",
-		"## Decisions（已确认的关键决定与理由）",
-		"## Failed Attempts（尝试过但失败的方案/命令与报错原因，防止后续重复踩坑）",
-		"## Next Steps（下一步明确行动）",
-		"",
-		"要求：严禁省略硬约束、否定条件与失败路径；文件路径、PDF 页码、URL 与落盘 artifact 路径会由外置代码确定性重新挂载，请勿编造未出现的路径。",
-	];
+function extractVisibleNonThinkingText(msg: AgentMessage): string {
+	if (msg.role === "user") {
+		if (typeof msg.content === "string") return msg.content;
+		return msg.content
+			.filter((b): b is TextContent => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+	}
+	if (msg.role === "assistant") {
+		// Strictly take `type === "text"` and `toolCall` name/args; NEVER `type === "thinking"` or `reasoning_content`!
+		const parts: string[] = [];
+		for (const block of msg.content) {
+			if (block.type === "text") {
+				parts.push(block.text);
+			} else if (block.type === "toolCall") {
+				parts.push(`[toolCall:${block.name}] ${JSON.stringify(block.arguments)}`);
+			}
+		}
+		return parts.join("\n");
+	}
+	if (msg.role === "toolResult") {
+		if (msg.toolName === "search_session_history") return ""; // Avoid self-echo noise
+		return msg.content
+			.filter((b): b is TextContent => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+	}
+	return "";
+}
 
-	if (params.todos.length > 0) {
-		parts.push("", "当前活跃 TODO 清单（外置真相源）：");
-		for (const item of params.todos) {
-			parts.push(`- [${item.status}] (${item.id}) ${item.title}`);
+function buildMatchSnippet(text: string, query: string, isRegex: boolean): string {
+	const single = text.replace(/\s+/g, " ").trim();
+	if (single.length <= 200) return single;
+	let pos = -1;
+	if (!isRegex) {
+		pos = single.toLowerCase().indexOf(query.toLowerCase());
+	} else {
+		try {
+			const m = new RegExp(query, "i").exec(single);
+			pos = m ? m.index : -1;
+		} catch {
+			pos = -1;
 		}
 	}
-
-	if (params.pinnedAnchors.length > 0) {
-		parts.push("", "用户已固定（Pinned）的不可压缩关键锚点（供上下文对齐，原文将另行强制保留）：");
-		for (const anchor of params.pinnedAnchors) {
-			parts.push(`- (${anchor.id}) ${anchor.text}`);
-		}
-	}
-
-	if (params.customInstructions && params.customInstructions.trim().length > 0) {
-		parts.push("", `补充要求：${params.customInstructions.trim()}`);
-	}
-
-	return parts.join("\n");
+	if (pos < 0) return `${single.slice(0, 200)}...`;
+	const start = Math.max(0, pos - 70);
+	const end = Math.min(single.length, pos + 130);
+	return `${start > 0 ? "..." : ""}${single.slice(start, end)}${end < single.length ? "..." : ""}`;
 }
 
 /**
- * Deterministically mount externalized state (pinned verbatim anchors, active TODOs, SourceIndex)
- * outside LLM summary rewriting so critical provenance and constraints are never lost.
+ * Assemble the final `[1B]` C2 compaction summary by combining the 5-slot LLM text
+ * (`Goal / Constraints / Decisions / Failed Attempts / Next Steps` + optional `Progress In Current Turn`)
+ * with deterministic `<pinned_requirements>` and `<external_state_snapshot>` (NEVER rewritten by LLM!).
  */
-export function assembleFidelityCompactionSummary(params: {
-	llmSummary: string;
-	sourceIndex: SourceIndex;
-	pinnedAnchors: readonly PinnedAnchor[];
+export function buildC2StructuredCompactionMarkdown(params: {
+	llmFiveSlotBody: string;
+	turnPrefixProgress?: string;
+	pins: readonly PinnedAnchor[];
+	activeSkills: readonly Pick<ActiveSkillRecord, "name" | "path">[];
 	todos: readonly TodoItem[];
-	acceptanceCriteria?: readonly AcceptanceCriterion[];
-	degradedReason?: string;
-}): string {
-	const blocks: string[] = [];
+	activeTaskId: string | null;
+	sourceIndexStore: SourceIndexStore;
+	sourceIndexMaxTokens?: number;
+}): { markdown: string; sourceIndexTokens: number } {
+	const sections: string[] = [ensureFiveSlotHeadings(params.llmFiveSlotBody.trim())];
 
-	if (params.degradedReason) {
-		blocks.push(
-			`> [熔断降级压缩检查点] 自动 LLM 摘要已触发连续失败熔断（${params.degradedReason}），以下为确定性保留的外置状态与出处索引。`,
-		);
+	if (params.turnPrefixProgress && params.turnPrefixProgress.trim().length > 0) {
+		sections.push(`## Progress In Current Turn\n${params.turnPrefixProgress.trim()}`);
 	}
 
-	blocks.push(params.llmSummary.trim());
-
-	if (params.pinnedAnchors.length > 0) {
-		blocks.push(
-			"<pinned_anchors>",
-			...params.pinnedAnchors.map(
-				(anchor) => `[${anchor.id}${anchor.entryId ? ` entry=${anchor.entryId}` : ""}] ${anchor.text}`,
-			),
-			"</pinned_anchors>",
-		);
+	if (params.pins.length > 0) {
+		const pinLines = params.pins.map((p) => `- ${p.entryId ? `[entry:${p.entryId}] ` : ""}${p.content}`);
+		sections.push(`<pinned_requirements>\n${pinLines.join("\n")}\n</pinned_requirements>`);
 	}
 
-	if (params.acceptanceCriteria && params.acceptanceCriteria.length > 0) {
-		blocks.push(
-			"<acceptance_criteria>",
-			...params.acceptanceCriteria.map(
-				(c) =>
-					`- [${c.id}] (${c.status}, source=${c.source}, verify=${c.verify}) ${c.description}${c.verificationEvidence ? ` | evidence=${c.verificationEvidence}` : ""}`,
-			),
-			"</acceptance_criteria>",
-		);
-	}
+	const srcView = params.sourceIndexStore.renderForCompactionView(params.sourceIndexMaxTokens ?? 800);
+	const skillLines =
+		params.activeSkills.length > 0
+			? params.activeSkills.map((s) => `    - ${s.name} (${s.path.replace(/\\/g, "/")})`).join("\n")
+			: "    - (none)";
 
-	if (params.todos.length > 0) {
-		blocks.push(
-			"<active_todos>",
-			...params.todos.map((item) => `- [${item.status}] (${item.id}) ${item.title}`),
-			"</active_todos>",
-		);
-	}
+	const visibleTodos = params.activeTaskId
+		? params.todos.filter((t) => t.taskId === params.activeTaskId)
+		: params.todos.filter((t) => !(t.status === "cancelled" && t.cancelled_by === "system"));
+	const todoLines =
+		visibleTodos.length > 0
+			? visibleTodos
+					.map((t) => `    - [${t.status}${t.verified ? ", verified" : ""}] ${t.id}: ${t.title}`)
+					.join("\n")
+			: "    - (none)";
 
-	blocks.push(formatSourceIndexXml(params.sourceIndex));
-	blocks.push(
-		"<history_recall_hint>原始无损会话记录已完整保留，若需核查已归档轮次的原文细节，请调用 search_session_history(query) 工具按需回查。</history_recall_hint>",
+	const indentedSources = srcView.text
+		.split("\n")
+		.map((l) => `    ${l}`)
+		.join("\n");
+
+	sections.push(
+		[
+			'<external_state_snapshot note="todo/activeSkills 为压缩时刻快照，动态状态以最新 agent_status 为准">',
+			"  <active_skills>",
+			skillLines,
+			"  </active_skills>",
+			`  <todos taskId="${params.activeTaskId ?? "none"}">`,
+			todoLines,
+			"  </todos>",
+			`  <source_index viewBudgetTokens="${params.sourceIndexMaxTokens ?? 800}">`,
+			indentedSources,
+			"  </source_index>",
+			"</external_state_snapshot>",
+		].join("\n"),
 	);
 
-	return blocks.filter((b) => b.length > 0).join("\n\n");
+	return {
+		markdown: sections.join("\n\n"),
+		sourceIndexTokens: srcView.tokens,
+	};
 }
 
-/** Search lossless raw session entries (JSONL) by Chinese/English query terms. */
-export function searchSessionEntries(entries: readonly SessionEntry[], query: string, limit = 8): SessionHistoryHit[] {
-	const trimmed = query.trim();
-	if (trimmed.length === 0) return [];
-
-	const normalizedQuery = trimmed.toLowerCase();
-	const terms = normalizedQuery.split(/\s+/).filter((t) => t.length > 0);
-	const hits: SessionHistoryHit[] = [];
-
-	for (const entry of entries) {
-		if (entry.type !== "message" && entry.type !== "custom_message") continue;
-		const role = entry.type === "message" ? entry.message.role : `custom:${entry.customType}`;
-		const rawText =
-			entry.type === "message"
-				? extractAgentMessagePlainText(entry.message)
-				: typeof entry.content === "string"
-					? entry.content
-					: extractTextContent(entry.content);
-		if (rawText.trim().length === 0) continue;
-
-		const lower = rawText.toLowerCase();
-		const matchedTerms = terms.filter((term) => lower.includes(term));
-		if (matchedTerms.length === 0) continue;
-
-		const exactPhraseBoost = lower.includes(normalizedQuery) ? 2 : 0;
-		const score = matchedTerms.length + exactPhraseBoost;
-		const firstIndex = lower.indexOf(matchedTerms[0]);
-		const snippet = buildSnippet(rawText, firstIndex, 220);
-
-		hits.push({
-			entryId: entry.id,
-			role,
-			timestamp: entry.timestamp,
-			snippet,
-			matchedTerms,
-			score,
-		});
+function ensureFiveSlotHeadings(raw: string): string {
+	const required = ["## Goal", "## Constraints", "## Decisions", "## Failed Attempts", "## Next Steps"];
+	const hasAll = required.every((h) => raw.includes(h));
+	if (hasAll) return raw;
+	if (!raw) {
+		return required.map((h) => `${h}\n- (待补充)`).join("\n\n");
 	}
-
-	hits.sort((a, b) => b.score - a.score || b.timestamp.localeCompare(a.timestamp));
-	return hits.slice(0, Math.max(1, Math.min(20, limit)));
+	const missing = required.filter((h) => !raw.includes(h));
+	return `${raw}\n\n${missing.map((h) => `${h}\n- (无新增记录)`).join("\n\n")}`;
 }
 
-/** Read raw lossless session entries from the on-disk JSONL file when available. */
-export function readRawSessionEntries(
-	sessionFile: string | undefined,
-	fallbackEntries: readonly SessionEntry[],
-): SessionEntry[] {
-	if (sessionFile && existsSync(sessionFile)) {
-		try {
-			const raw = readFileSync(sessionFile, "utf8");
-			const entries: SessionEntry[] = [];
-			for (const line of raw.split(/\r?\n/)) {
-				const trimmed = line.trim();
-				if (!trimmed) continue;
-				const parsed: unknown = JSON.parse(trimmed);
-				if (isPlainRecord(parsed) && typeof parsed.type === "string" && parsed.type !== "session") {
-					entries.push(parsed as unknown as SessionEntry);
-				}
-			}
-			if (entries.length > 0) return entries;
-		} catch {
-			// Fall back to in-memory entries if raw JSONL cannot be parsed.
-		}
-	}
-	return [...fallbackEntries];
+/** Build deterministic degraded fallback summary when C2 circuit breaker opens (`COMPACTION_CIRCUIT_OPEN`). */
+export function buildCircuitOpenFallbackSummary(params: {
+	pins: readonly PinnedAnchor[];
+	activeSkills: readonly Pick<ActiveSkillRecord, "name" | "path">[];
+	todos: readonly TodoItem[];
+	activeTaskId: string | null;
+	sourceIndexStore: SourceIndexStore;
+	sourceIndexMaxTokens?: number;
+}): string {
+	const fallbackBody = [
+		"## Goal",
+		"- [COMPACTION_CIRCUIT_OPEN: C2 自动摘要连续失败 2 次已触发熔断降级，以下保留外置核心状态与最近对话原文；可用 search_session_history 回查早期细节]",
+		"## Constraints",
+		"- 严格遵守 <pinned_requirements> 与静态前缀指令规则",
+		"## Decisions",
+		"- 已启用 90% 硬窗口保留轮次兜底截断",
+		"## Failed Attempts",
+		"- 云端 C2 摘要调用连续失败 2 次",
+		"## Next Steps",
+		"- 按 <todos> 当前进度继续推进，或提示用户手动执行 /compact 重置熔断器",
+	].join("\n");
+
+	return buildC2StructuredCompactionMarkdown({
+		llmFiveSlotBody: fallbackBody,
+		pins: params.pins,
+		activeSkills: params.activeSkills,
+		todos: params.todos,
+		activeTaskId: params.activeTaskId,
+		sourceIndexStore: params.sourceIndexStore,
+		sourceIndexMaxTokens: params.sourceIndexMaxTokens,
+	}).markdown;
 }
 
-/** Attach L1 spill, L2 micro-compaction, L3 fidelity compaction, /pin, and search_session_history. */
+export interface AttachCompactionOptions {
+	summarizer?: C2SummarizerFn;
+	sourceIndexStore: SourceIndexStore;
+	getActiveSkills?: () => readonly ActiveSkillRecord[];
+	getContextWindowTokens?: () => number;
+	onBeforeC2CompactEnqueueDistill?: (sessionId: string, branchEntries: readonly SessionEntry[]) => void;
+}
+
+export interface AttachedCompactionController {
+	pinStore: PinStore;
+	breaker: CompactionCircuitBreaker;
+	sourceIndexStore: SourceIndexStore;
+}
+
+/**
+ * Attach 1A C1 write-time spill, `search_session_history`, `[1B]` `/pin` + `/unpin`,
+ * and `[1B]` C2 synchronous boundary compaction (`turn_end` / `agent_before_settle` + `session_before_compact`)
+ * onto pi's ExtensionAPI.
+ */
 export function attachCompactionModule(
 	pi: ExtensionAPI,
-	runtime: AssistantRuntime,
+	runtime: { config: AssistantConfig; workspace: WorkspacePaths },
 	todoStore: TodoStore,
-	options: AttachCompactionOptions = {},
-): { pinStore: PinStore; circuitBreaker: CompactionCircuitBreaker } {
-	const pinStore = new PinStore(runtime.workspace.artifactsDir);
-	const circuitBreaker = new CompactionCircuitBreaker(MAX_CONSECUTIVE_COMPACTION_FAILURES);
-	const summarizer = options.summarizer;
+	options: AttachCompactionOptions,
+): AttachedCompactionController {
+	const pinStore = new PinStore();
+	const breaker = new CompactionCircuitBreaker();
+	const sourceIndexStore = options.sourceIndexStore;
+
+	const getContextWindow = (): number =>
+		options.getContextWindowTokens ? options.getContextWindowTokens() : runtime.config.models.primary.contextWindow;
+
+	const getSoftThreshold = (): number =>
+		computeC2SoftThreshold(
+			getContextWindow(),
+			runtime.config.context.compaction.maxSoftTokens,
+			runtime.config.context.compaction.ratioThreshold,
+		);
 
 	pi.on("session_start", (_event, ctx) => {
-		pinStore.loadSession(ctx.sessionManager.getSessionId());
-		circuitBreaker.reset();
+		const branch = ctx.sessionManager.getBranch();
+		pinStore.replayFromBranch(branch);
+		sourceIndexStore.replayFromBranch(branch);
+		breaker.reset();
 	});
 
-	// L1 write-time artifact spill + frozen preview.
+	pi.on("session_tree", (_event, ctx) => {
+		const branch = ctx.sessionManager.getBranch();
+		pinStore.replayFromBranch(branch);
+		sourceIndexStore.replayFromBranch(branch);
+	});
+
+	pi.on("before_agent_start", (event) => {
+		if (event.messageType === "user") {
+			sourceIndexStore.advanceTurn();
+		}
+	});
+
+	// 1A C1 Write-Time Spill + SourceIndex capture on `tool_result`
 	pi.on("tool_result", (event, ctx) => {
-		const fullText = extractTextContent(event.content);
-		if (fullText.length === 0) return undefined;
+		const sessionId = ctx.sessionManager.getSessionId();
+		let didRecordSource = false;
 
-		const spilled = spillLargeToolOutput({
-			artifactsDir: runtime.workspace.artifactsDir,
-			sessionId: ctx.sessionManager.getSessionId(),
-			toolCallId: event.toolCallId,
-			toolName: event.toolName,
-			fullText,
-		});
-		if (!spilled) return undefined;
+		// Record file / URL / failed command into SourceIndex
+		const rawPath = typeof event.input.path === "string" ? event.input.path.trim() : "";
+		if (!event.isError && rawPath) {
+			if (event.toolName === "read") {
+				sourceIndexStore.record({ kind: "file", key: rawPath, op: "read" }, ctx.cwd);
+				didRecordSource = true;
+			} else if (event.toolName === "edit") {
+				sourceIndexStore.record({ kind: "file", key: rawPath, op: "edit" }, ctx.cwd);
+				didRecordSource = true;
+			} else if (event.toolName === "write") {
+				sourceIndexStore.record({ kind: "file", key: rawPath, op: "write" }, ctx.cwd);
+				didRecordSource = true;
+			}
+		}
+		if (!event.isError && event.toolName === "fetch_url" && typeof event.input.url === "string") {
+			sourceIndexStore.record({ kind: "url", key: event.input.url, op: "fetch" });
+			didRecordSource = true;
+		}
+		if (event.isError && (event.toolName === "bash" || event.toolName === "powershell")) {
+			const cmd = typeof event.input.command === "string" ? event.input.command.slice(0, 120) : event.toolName;
+			sourceIndexStore.record({ kind: "failed_command", key: `${event.toolName}: ${cmd}`, op: "exec_fail" });
+			didRecordSource = true;
+		}
 
-		const existingDetails = isPlainRecord(event.details) ? event.details : {};
-		return {
-			content: [{ type: "text", text: spilled.previewText }],
-			details: {
-				...existingDetails,
-				assistantArtifact: {
-					path: spilled.artifactPath,
-					bytes: spilled.bytes,
-					lineCount: spilled.lineCount,
-					reusedFrozen: spilled.reusedFrozen,
-				},
-			},
-		};
-	});
+		let modifiedContent: typeof event.content | undefined;
+		if (runtime.config.flags.c1Offload && event.toolName !== "read") {
+			const textBlocks = event.content.filter((b): b is TextContent => b.type === "text");
+			if (textBlocks.length > 0) {
+				const fullText = textBlocks.map((b) => b.text).join("\n");
+				const spill = processC1ToolOutput({
+					toolName: event.toolName,
+					toolCallId: event.toolCallId,
+					toolInput: event.input,
+					fullText,
+					workspaceRoot: runtime.workspace.root,
+					artifactsDir: runtime.workspace.artifactsDir,
+					sessionId,
+					cwd: ctx.cwd,
+					maxBytes: runtime.config.context.c1SpillThresholdBytes,
+					maxLines: runtime.config.context.c1SpillThresholdLines,
+				});
+				if (spill.spilled || spill.antiMatryoshkaBlocked) {
+					const nonText = event.content.filter((b) => b.type !== "text");
+					modifiedContent = [{ type: "text", text: spill.previewText }, ...nonText];
+					if (spill.artifactRelPath) {
+						sourceIndexStore.record(
+							{ kind: "artifact", key: spill.artifactRelPath, op: "spill" },
+							runtime.workspace.root,
+						);
+						didRecordSource = true;
+					}
+				}
+			}
+		}
 
-	// L2 zero-LLM batch folding (60%-65%) + proactive L3 trigger (70%-75%).
-	pi.on("turn_end", (event, ctx) => {
-		const contextWindow = ctx.model?.contextWindow ?? 0;
-		if (contextWindow <= 0) return undefined;
-
-		const estimate = estimateConversationTokens(event.context.contextMessages);
-		const ratio = computeUsageRatio(estimate.tokens, contextWindow);
-
-		let edits: ContextEditEntryDraft[] = [];
-		let savedTokens = 0;
-
-		if (runtime.config.features.l2MicroCompact && ratio >= L2_COMPACT_THRESHOLD_RATIO) {
-			const plan = planL2MicroCompactEdits({
-				contextEntries: event.context.contextEntries,
-				artifactsDir: runtime.workspace.artifactsDir,
-				sessionId: ctx.sessionManager.getSessionId(),
-				pinnedEntryIds: pinStore.getPinnedEntryIds(),
+		if (didRecordSource) {
+			pi.appendEntry(SOURCE_INDEX_CUSTOM_TYPE, {
+				entries: sourceIndexStore.getAllEntries(),
 			});
-			edits = plan.edits;
-			savedTokens = plan.savedTokens;
 		}
 
-		const postL2Ratio = computeUsageRatio(Math.max(0, estimate.tokens - savedTokens), contextWindow);
-		if (postL2Ratio >= L3_COMPACT_THRESHOLD_RATIO && !circuitBreaker.isTripped() && ctx.model) {
-			ctx.compact();
-		}
-
-		if (edits.length > 0) {
-			return {
-				entries: [...event.entries, ...edits],
-			};
+		if (modifiedContent) {
+			return { content: modifiedContent };
 		}
 		return undefined;
 	});
 
-	// L3 task-aware fidelity compaction + 2-failure circuit breaker.
-	pi.on("session_before_compact", async (event, ctx) => {
-		const todos = todoStore.getItems();
-		const pinnedAnchors = pinStore.getAll();
-		const sourceIndex = extractSourceIndex(event.branchEntries, event.preparation.messagesToSummarize);
+	// Shared C2 compaction drafter for `turn_end` / `agent_before_settle`
+	const maybeBuildBoundaryC2Draft = async (
+		contextMessages: readonly AgentMessage[],
+		ctx: {
+			cwd: string;
+			hasUI: boolean;
+			ui: { notify(msg: string, level?: "info" | "warning" | "error"): void };
+			sessionManager: { getSessionId(): string; getBranch(): SessionEntry[] };
+		},
+	): Promise<CompactionEntryDraft | undefined> => {
+		if (!runtime.config.flags.c2Compaction) return undefined;
 
-		if (circuitBreaker.isTripped() && event.reason !== "manual") {
-			const degraded = buildDegradedCompactionResult(
-				event,
-				sourceIndex,
-				pinnedAnchors,
-				todos,
-				`连续失败 ${circuitBreaker.getConsecutiveFailures()} 次，已熔断自动压缩`,
-			);
+		const windowTokens = getContextWindow();
+		const softThreshold = getSoftThreshold();
+		const hardWindow = Math.floor(windowTokens * HARD_CONTEXT_WINDOW_RATIO);
+		const est = estimateConversationTokens(contextMessages);
+
+		if (est.tokens < softThreshold) {
+			return undefined;
+		}
+
+		// Check `/pin` ratio warnings / >50% pause
+		const pinStatus = pinStore.evaluatePinRatioStatus(
+			softThreshold,
+			runtime.config.context.compaction.pinMaxRatio,
+		);
+		if (pinStatus === "pause_over_50pct" && est.tokens < hardWindow) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(
-					"自动压缩熔断器已触发，已降级为确定性外置状态保留模式，请检查模型状态或手动 /compact。",
+					"/pin 钉住内容已超过压缩阈值的 50%，已暂停自动 C2 压缩以保留对话空间，请先执行 /unpin 精简。",
 					"warning",
 				);
 			}
-			return { compaction: degraded };
+			return undefined;
+		}
+		if (pinStatus === "warn_over_20pct" && ctx.hasUI) {
+			ctx.ui.notify("提示：当前 /pin 钉住内容已超过新压缩阈值的 20%，建议执行 /unpin 清理不再需要的锚点。", "warning");
 		}
 
-		const model = ctx.model;
-		if (!model) {
-			const tripped = circuitBreaker.recordFailure("no active model");
-			if (tripped) {
-				return {
-					compaction: buildDegradedCompactionResult(
-						event,
-						sourceIndex,
-						pinnedAnchors,
-						todos,
-						"无可用模型，连续失败触发熔断降级",
-					),
-				};
+		if (breaker.isCoolingDown(est.tokens, hardWindow)) {
+			return undefined;
+		}
+
+		const branchEntries = ctx.sessionManager.getBranch();
+		if (branchEntries.length < 2) return undefined;
+
+		// Proactively enqueue M1/M2 distill jobs BEFORE compacting away raw turns!
+		const sessionId = ctx.sessionManager.getSessionId();
+		options.onBeforeC2CompactEnqueueDistill?.(sessionId, branchEntries);
+
+		// Two-level atomic cut point reusing pi's `findCutPoint` (`isSplitTurn` aware!)
+		let latestCompactionIdx = -1;
+		for (let i = branchEntries.length - 1; i >= 0; i--) {
+			if (branchEntries[i]?.type === "compaction") {
+				latestCompactionIdx = i;
+				break;
 			}
-			throw new Error("Compaction failed: no active model available");
+		}
+		const startIdx = latestCompactionIdx >= 0 ? latestCompactionIdx + 1 : 0;
+		const keepRecentTokens = Math.max(4000, Math.floor(softThreshold * 0.25));
+		const cut = findCutPoint(branchEntries, startIdx, branchEntries.length, keepRecentTokens);
+		const firstKeptEntry = branchEntries[cut.firstKeptEntryIndex];
+		const firstKeptEntryId = firstKeptEntry?.id ?? null;
+
+		const historyEnd = cut.isSplitTurn && cut.turnStartIndex >= startIdx ? cut.turnStartIndex : cut.firstKeptEntryIndex;
+		const toSummarizeMessages: AgentMessage[] = [];
+		for (let i = startIdx; i < historyEnd; i++) {
+			const e = branchEntries[i];
+			if (e) toSummarizeMessages.push(...sessionEntryToContextMessages(e));
+		}
+		const turnPrefixMessages: AgentMessage[] = [];
+		if (cut.isSplitTurn && cut.turnStartIndex >= startIdx) {
+			for (let i = cut.turnStartIndex; i < cut.firstKeptEntryIndex; i++) {
+				const e = branchEntries[i];
+				if (e) turnPrefixMessages.push(...sessionEntryToContextMessages(e));
+			}
 		}
 
-		if (!summarizer) {
+		// If circuit breaker is already open: apply 90% hard window fallback truncation!
+		if (breaker.isOpen()) {
+			if (est.tokens < hardWindow) {
+				return undefined;
+			}
+			const keptTokens = estimateKeptEntriesTokens(branchEntries, cut.firstKeptEntryIndex);
+			if (keptTokens >= hardWindow) {
+				throw new AssistantError(
+					"CONTEXT_OVERFLOW",
+					`单轮上下文（${keptTokens} Tokens）已超过模型 90% 硬窗口安全上限（${hardWindow} Tokens），且自动压缩已熔断。请执行 /compact 或开启新会话。`,
+				);
+			}
+			const fallbackSummary = buildCircuitOpenFallbackSummary({
+				pins: pinStore.getAll(),
+				activeSkills: options.getActiveSkills?.() ?? [],
+				todos: todoStore.getItems(),
+				activeTaskId: todoStore.getActiveTaskId(),
+				sourceIndexStore,
+				sourceIndexMaxTokens: runtime.config.context.compaction.sourceIndexViewMaxTokens,
+			});
 			return {
-				compaction: buildDegradedCompactionResult(
-					event,
-					sourceIndex,
-					pinnedAnchors,
-					todos,
-					"未注入 L3 摘要执行器，已按确定性外置状态保留模式生成检查点",
-				),
+				type: "compaction",
+				summary: fallbackSummary,
+				firstKeptEntryId,
+				details: { phase: "1B", mode: "circuit_open_fallback", isSplitTurn: cut.isSplitTurn },
 			};
 		}
 
-		const instructions = buildL3CompactionInstructions({
-			todos,
-			pinnedAnchors,
-			customInstructions: event.customInstructions,
-		});
+		if (!options.summarizer) {
+			return undefined;
+		}
 
 		try {
-			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-			if (!auth.ok) {
-				throw new Error(auth.error);
+			const prevSummary =
+				latestCompactionIdx >= 0 && branchEntries[latestCompactionIdx]?.type === "compaction"
+					? (branchEntries[latestCompactionIdx] as Extract<SessionEntry, { type: "compaction" }>).summary
+					: undefined;
+
+			const llmRes = await options.summarizer({
+				messages: toSummarizeMessages,
+				turnPrefixMessages,
+				isSplitTurn: cut.isSplitTurn,
+				previousSummary: prevSummary,
+				sessionId,
+				customInstructions: buildC2SummarizerInstructions(todoStore.getItems(), options.getActiveSkills?.() ?? []),
+			});
+
+			const turnPrefixNote =
+				cut.isSplitTurn && turnPrefixMessages.length > 0
+					? `本轮超长已在完整工具调用边界切分（共折叠本轮前置消息 ${turnPrefixMessages.length} 条）。`
+					: undefined;
+
+			const built = buildC2StructuredCompactionMarkdown({
+				llmFiveSlotBody: llmRes.text,
+				turnPrefixProgress: turnPrefixNote,
+				pins: pinStore.getAll(),
+				activeSkills: options.getActiveSkills?.() ?? [],
+				todos: todoStore.getItems(),
+				activeTaskId: todoStore.getActiveTaskId(),
+				sourceIndexStore,
+				sourceIndexMaxTokens: runtime.config.context.compaction.sourceIndexViewMaxTokens,
+			});
+
+			const summaryTokens = estimateTextTokens(built.markdown);
+			const keptTokens = estimateKeptEntriesTokens(branchEntries, cut.firstKeptEntryIndex);
+			const projectedAfter = summaryTokens + keptTokens;
+
+			const cd = breaker.recordSuccess(est.tokens, projectedAfter, softThreshold, hardWindow);
+			if (cd.enteredCooldown && ctx.hasUI) {
+				ctx.ui.notify(
+					`自动压缩收益较低（仅释放 ${Math.round(cd.freedRatio * 100)}%），已进入冷却防抖。建议检查静态前缀或 /pin 占比。`,
+					"info",
+				);
 			}
-			const summaryResult = await summarizer({
-				messages: event.preparation.messagesToSummarize,
-				model,
-				reserveTokens: event.preparation.settings.reserveTokens,
-				apiKey: auth.apiKey,
-				headers: normalizeStringHeaders(auth.headers),
-				signal: event.signal,
-				customInstructions: instructions,
-				previousSummary: event.preparation.previousSummary,
-				thinkingLevel: ctx.thinkingLevel,
-				sessionId: ctx.sessionManager.getSessionId(),
-			});
-
-			const acceptanceCriteria = options.getAcceptanceCriteria?.() ?? [];
-			const fullSummary = assembleFidelityCompactionSummary({
-				llmSummary: summaryResult.text,
-				sourceIndex,
-				pinnedAnchors,
-				todos,
-				acceptanceCriteria,
-			});
-
-			circuitBreaker.recordSuccess();
-			const details: FidelityCompactionDetails = {
-				version: 1,
-				degraded: false,
-				sourceIndex,
-				pinnedAnchors,
-				todos,
-				acceptanceCriteria: acceptanceCriteria.length > 0 ? acceptanceCriteria : undefined,
-			};
 
 			return {
-				compaction: {
-					summary: fullSummary,
-					firstKeptEntryId: event.preparation.firstKeptEntryId,
-					tokensBefore: event.preparation.tokensBefore,
-					estimatedTokensAfter: estimateTextTokens(fullSummary),
-					usage: summaryResult.usage,
-					details,
+				type: "compaction",
+				summary: built.markdown,
+				firstKeptEntryId,
+				usage: llmRes.usage,
+				details: {
+					phase: "1B",
+					mode: "c2_structured",
+					isSplitTurn: cut.isSplitTurn,
+					sourceIndexTokens: built.sourceIndexTokens,
+					tokensBefore: est.tokens,
+					tokensAfterEstimate: projectedAfter,
 				},
 			};
 		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			const tripped = circuitBreaker.recordFailure(reason);
-			if (tripped) {
-				if (ctx.hasUI) {
-					ctx.ui.notify(
-						`对话压缩连续失败 ${circuitBreaker.getConsecutiveFailures()} 次，已触发熔断并降级保留核心锚点与出处索引（原因：${reason}）。`,
-						"warning",
-					);
-				}
-				return {
-					compaction: buildDegradedCompactionResult(event, sourceIndex, pinnedAnchors, todos, reason),
-				};
+			const failState = breaker.recordFailure();
+			if (failState.circuitOpen && ctx.hasUI) {
+				ctx.ui.notify(
+					`COMPACTION_CIRCUIT_OPEN：自动 C2 压缩连续失败 ${failState.failures} 次已触发熔断降级（${error instanceof Error ? error.message : String(error)}）。后续将在 90% 硬窗口执行保底截断；手动运行 /compact 成功可重置。`,
+					"warning",
+				);
 			}
-			throw error;
+			return undefined;
+		}
+	};
+
+	pi.on("turn_end", async (event, ctx) => {
+		if (!event.continue) return undefined;
+		const draft = await maybeBuildBoundaryC2Draft(event.context.contextMessages, ctx);
+		return draft ? { entries: [draft] } : undefined;
+	});
+
+	pi.on("agent_before_settle", async (event, ctx) => {
+		// Skip if a compaction draft was already committed in `turn_end`
+		if (event.entries.some((e) => e.type === "compaction")) return undefined;
+		const draft = await maybeBuildBoundaryC2Draft(event.context.contextMessages, ctx);
+		return draft ? { entries: [draft] } : undefined;
+	});
+
+	// Route manual `/compact [instructions]` and native overflow fallback through the same C2 structured fidelity mounts
+	pi.on("session_before_compact", async (event, ctx) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		options.onBeforeC2CompactEnqueueDistill?.(sessionId, event.branchEntries);
+
+		if (!options.summarizer) return undefined;
+
+		try {
+			const llmRes = await options.summarizer({
+				messages: event.preparation.messagesToSummarize,
+				turnPrefixMessages: event.preparation.turnPrefixMessages,
+				isSplitTurn: event.preparation.isSplitTurn,
+				previousSummary: event.preparation.previousSummary,
+				customInstructions: [
+					buildC2SummarizerInstructions(todoStore.getItems(), options.getActiveSkills?.() ?? []),
+					event.customInstructions ?? "",
+				]
+					.filter(Boolean)
+					.join("\n"),
+				signal: event.signal,
+				sessionId,
+			});
+
+			// Manual `/compact` success resets the 2-failure circuit breaker!
+			breaker.reset();
+
+			const built = buildC2StructuredCompactionMarkdown({
+				llmFiveSlotBody: llmRes.text,
+				turnPrefixProgress: event.preparation.isSplitTurn
+					? `本轮前半段（${event.preparation.turnPrefixMessages.length} 条消息）已在工具边界归档。`
+					: undefined,
+				pins: pinStore.getAll(),
+				activeSkills: options.getActiveSkills?.() ?? [],
+				todos: todoStore.getItems(),
+				activeTaskId: todoStore.getActiveTaskId(),
+				sourceIndexStore,
+				sourceIndexMaxTokens: runtime.config.context.compaction.sourceIndexViewMaxTokens,
+			});
+
+			const result: CompactionResult = {
+				summary: built.markdown,
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+				details: {
+					phase: "1B",
+					mode: "c2_manual_or_overflow",
+					sourceIndexTokens: built.sourceIndexTokens,
+				},
+			};
+			return { compaction: result };
+		} catch (error) {
+			breaker.recordFailure();
+			if (ctx.hasUI) {
+				ctx.ui.notify(`C2 摘要失败，回退原生压缩：${error instanceof Error ? error.message : String(error)}`, "warning");
+			}
+			return undefined;
 		}
 	});
 
-	pi.on("session_compact", () => {
-		circuitBreaker.recordSuccess();
-	});
-
-	pi.on("session_compact_failed", (event, ctx) => {
-		if (event.aborted) return;
-		if (!event.fromExtension) {
-			const tripped = circuitBreaker.recordFailure(event.errorMessage ?? "compaction failed");
-			if (tripped && ctx.hasUI) {
-				ctx.ui.notify("对话压缩连续失败达 2 次，已触发自动压缩熔断保护。", "warning");
-			}
-		}
-	});
-
-	// /pin command for uncompressible anchors.
-	pi.registerCommand("pin", {
-		description: "将当前关键需求、硬约束或指定消息固定为不可压缩锚点（用法: /pin [list | <entryId> | <约束文本>]）",
-		handler: async (args, ctx) => {
-			const trimmed = args.trim();
-			if (trimmed === "list") {
-				const all = pinStore.getAll();
-				const msg =
-					all.length === 0
-						? "当前会话暂无 Pinned 锚点。"
-						: all.map((a) => `${a.id}${a.entryId ? ` (${a.entryId})` : ""}: ${a.text}`).join("\n");
-				notifyOrLog(ctx, msg, "info");
-				return;
-			}
-
-			const entries = ctx.sessionManager.getBranch();
-			let anchor: PinnedAnchor;
-
-			if (trimmed.length === 0) {
-				const latestUser = [...entries]
-					.reverse()
-					.find((entry) => entry.type === "message" && entry.message.role === "user");
-				if (!latestUser || latestUser.type !== "message") {
-					notifyOrLog(ctx, "当前会话尚无可固定的用户消息，可直接使用 `/pin <约束文本>`。", "warning");
-					return;
-				}
-				const text = extractAgentMessagePlainText(latestUser.message);
-				anchor = pinStore.add(text, latestUser.id);
-			} else {
-				const matchedEntry = entries.find((entry) => entry.id === trimmed && entry.type === "message");
-				if (matchedEntry && matchedEntry.type === "message") {
-					anchor = pinStore.add(extractAgentMessagePlainText(matchedEntry.message), matchedEntry.id);
-				} else {
-					anchor = pinStore.add(trimmed);
-				}
-			}
-
-			pi.appendEntry(PIN_ENTRY_TYPE, { anchors: pinStore.getAll() });
-			notifyOrLog(ctx, `已固定锚点 [${anchor.id}]：${anchor.text.slice(0, 120)}`, "info");
-		},
-	});
-
-	pi.registerCommand("unpin", {
-		description: "移除指定的不可压缩锚点（用法: /unpin <pin-id>）",
-		handler: async (args, ctx) => {
-			const id = args.trim();
-			if (!id) {
-				notifyOrLog(ctx, "请指定要移除的锚点 ID，例如 `/unpin pin-1`。", "warning");
-				return;
-			}
-			const removed = pinStore.remove(id);
-			if (!removed) {
-				notifyOrLog(ctx, `未找到锚点 ${id}。`, "warning");
-				return;
-			}
-			pi.appendEntry(PIN_ENTRY_TYPE, { anchors: pinStore.getAll() });
-			notifyOrLog(ctx, `已移除锚点 ${id}。`, "info");
-		},
-	});
-
-	// Lossless archived history search tool.
+	// Register `search_session_history` tool
 	pi.registerTool({
 		name: "search_session_history",
 		label: "Search Session History",
 		description:
-			"在当前会话无损原始 JSONL 轨迹中按关键词检索被压缩或折叠的历史轮次原文（只读工具，支持中英文多词查询）。",
-		promptSnippet: "回查当前会话已压缩/折叠的原始无损历史记录",
+			"在当前会话原始 JSONL 历史中确定性回查早期细节（默认仅沿当前活跃分支字面量匹配并排除思考块；支持 regex 与跨分支检索）。",
+		promptSnippet: "回查当前会话早期原文记录（防压缩遗忘细节）",
 		parameters: SearchSessionHistoryParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const rawEntries = readRawSessionEntries(ctx.sessionManager.getSessionFile(), ctx.sessionManager.getEntries());
-			const hits = searchSessionEntries(rawEntries, params.query, params.limit ?? 8);
+			const activeBranch = ctx.sessionManager.getBranch();
+			let allEntries: SessionEntry[] | undefined;
+
+			if (params.includeAllBranches) {
+				const sessionFile = ctx.sessionManager.getSessionFile();
+				if (sessionFile && existsSync(sessionFile)) {
+					const parsed = parseSessionEntries(readFileSync(sessionFile, "utf8"));
+					allEntries = parsed.filter((x): x is SessionEntry => x.type !== "session");
+				}
+			}
+
+			const hits = searchSessionHistoryEntries({
+				activeBranchEntries: activeBranch,
+				allSessionEntries: allEntries,
+				query: params.query,
+				includeAllBranches: params.includeAllBranches,
+				regex: params.regex,
+				limit: params.limit,
+			});
+
 			if (hits.length === 0) {
 				return {
-					content: [{ type: "text", text: `未在原始会话历史中找到与 "${params.query}" 匹配的记录。` }],
-					details: { query: params.query, hits: [] },
+					content: [{ type: "text", text: `未在会话历史中检索到匹配 "${params.query}" 的记录。` }],
+					details: { count: 0, hits: [] },
 				};
 			}
 
-			const formatted = hits
-				.map((hit, index) => `${index + 1}. [${hit.entryId}] (${hit.role} @ ${hit.timestamp})\n   ${hit.snippet}`)
-				.join("\n\n");
-
+			const lines = hits.map(
+				(h, idx) =>
+					`${idx + 1}. [${h.entryId}] (${h.role} @ ${h.timestamp.slice(0, 19)})${h.onCurrentBranch ? "" : " [非当前分支]"}: ${h.snippet}`,
+			);
 			return {
-				content: [{ type: "text", text: `在原始会话历史中命中 ${hits.length} 条记录：\n\n${formatted}` }],
-				details: { query: params.query, hits },
+				content: [{ type: "text", text: lines.join("\n") }],
+				details: { count: hits.length, hits },
 			};
 		},
 	});
 
-	return { pinStore, circuitBreaker };
-}
+	// Register `[1B]` `/pin` and `/unpin` commands
+	pi.registerCommand("pin", {
+		description: "[1B] 钉住不可压缩硬约束文本或历史消息节点（上限 <= 压缩阈值的 20%，按分支隔离）",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			const softThreshold = getSoftThreshold();
+			const maxRatio = runtime.config.context.compaction.pinMaxRatio;
 
-function buildDegradedCompactionResult(
-	event: SessionBeforeCompactEvent,
-	sourceIndex: SourceIndex,
-	pinnedAnchors: readonly PinnedAnchor[],
-	todos: readonly TodoItem[],
-	reason: string,
-): CompactionResult<FidelityCompactionDetails> {
-	const recentSnippets = event.preparation.messagesToSummarize
-		.slice(-4)
-		.map((msg) => `- [${msg.role}] ${extractAgentMessagePlainText(msg).replace(/\s+/g, " ").slice(0, 180)}`)
-		.filter((line) => line.length > 0);
+			if (trimmed === "list") {
+				const pins = pinStore.getAll();
+				if (pins.length === 0) {
+					notifyOrLog(ctx, "当前分支未钉住任何 /pin 锚点。", "info");
+					return;
+				}
+				const cap = Math.floor(softThreshold * maxRatio);
+				const lines = [
+					`当前分支已钉住锚点（共 ${pinStore.getTotalTokens()} / ${cap} Tokens）：`,
+					...pins.map((p, i) => `  ${i + 1}. [${p.pinId}]${p.entryId ? ` (entry:${p.entryId})` : ""} (${p.tokenEstimate}T): ${p.content}`),
+				];
+				notifyOrLog(ctx, lines.join("\n"), "info");
+				return;
+			}
 
-	const degradedBody = [
-		"## Goal / Context (Degraded Fallback)",
-		"自动 LLM 压缩失败触发熔断降级，以下为截断保留的最近消息片段：",
-		...(recentSnippets.length > 0 ? recentSnippets : ["- (无可用最近消息片段)"]),
-	].join("\n");
+			// Parameterless `/pin`: pop up active-branch message list in TUI
+			if (!trimmed) {
+				if (!ctx.hasUI) {
+					notifyOrLog(ctx, "用法：/pin <硬约束文本> | /pin list（交互终端无参执行可从历史消息中选择）", "info");
+					return;
+				}
+				const branch = ctx.sessionManager.getBranch();
+				const candidates: Array<{ entryId: string; label: string; text: string }> = [];
+				for (let i = branch.length - 1; i >= 0 && candidates.length < 25; i--) {
+					const e = branch[i];
+					if (!e || e.type !== "message") continue;
+					if (e.message.role !== "user" && e.message.role !== "assistant") continue;
+					const text = extractVisibleNonThinkingText(e.message).trim();
+					if (!text) continue;
+					const single = text.replace(/\s+/g, " ").slice(0, 70);
+					candidates.push({
+						entryId: e.id,
+						label: `[${e.id}] (${e.message.role}) ${single}`,
+						text,
+					});
+				}
+				if (candidates.length === 0) {
+					ctx.ui.notify("当前分支暂无可钉住的历史消息。", "info");
+					return;
+				}
+				const labels = candidates.map((c) => c.label);
+				const chosen = await ctx.ui.select("选择要钉住进 <pinned_requirements> 的当前分支消息：", [...labels, "取消"]);
+				if (!chosen || chosen === "取消") return;
+				const picked = candidates[labels.indexOf(chosen)];
+				if (!picked) return;
 
-	const summary = assembleFidelityCompactionSummary({
-		llmSummary: degradedBody,
-		sourceIndex,
-		pinnedAnchors,
-		todos,
-		degradedReason: reason,
+				const res = pinStore.addPin(
+					{ kind: "entry", entryId: picked.entryId, content: picked.text },
+					{ softThresholdTokens: softThreshold, pinMaxRatio: maxRatio },
+				);
+				if (!res.ok) {
+					ctx.ui.notify(res.reason, "warning");
+					return;
+				}
+				pi.appendEntry(PINNED_ANCHORS_CUSTOM_TYPE, { phase: "1B", pins: pinStore.getAll() });
+				ctx.ui.notify(`已钉住历史消息 [${picked.entryId}]（当前共 ${res.totalTokens} Tokens）。`, "info");
+				return;
+			}
+
+			const res = pinStore.addPin(
+				{ kind: "text", content: trimmed },
+				{ softThresholdTokens: softThreshold, pinMaxRatio: maxRatio },
+			);
+			if (!res.ok) {
+				notifyOrLog(ctx, res.reason, "warning");
+				return;
+			}
+			pi.appendEntry(PINNED_ANCHORS_CUSTOM_TYPE, { phase: "1B", pins: pinStore.getAll() });
+			notifyOrLog(ctx, `已钉住硬约束 [${res.pin.pinId}]（当前共 ${res.totalTokens} Tokens）。`, "info");
+		},
+	});
+
+	pi.registerCommand("unpin", {
+		description: "[1B] 解除钉住的锚点（仅影响下一次 C2 压缩，不改写已有摘要以保缓存）",
+		handler: async (args, ctx) => {
+			let target = args.trim();
+			if (!target && ctx.hasUI) {
+				const pins = pinStore.getAll();
+				if (pins.length === 0) {
+					ctx.ui.notify("当前分支没有已钉住的 /pin 锚点。", "info");
+					return;
+				}
+				const labels = pins.map((p, i) => `${i + 1}. [${p.pinId}] ${p.content.replace(/\s+/g, " ").slice(0, 65)}`);
+				const chosen = await ctx.ui.select("选择要解除的 /pin 锚点：", [...labels, "取消"]);
+				if (!chosen || chosen === "取消") return;
+				target = pins[labels.indexOf(chosen)]?.pinId ?? "";
+			}
+			if (!target) {
+				notifyOrLog(ctx, "用法：/unpin <pinId | 序号>", "warning");
+				return;
+			}
+			const removed = pinStore.removePin(target);
+			if (!removed) {
+				notifyOrLog(ctx, `未找到锚点 "${target}"。`, "warning");
+				return;
+			}
+			pi.appendEntry(PINNED_ANCHORS_CUSTOM_TYPE, { phase: "1B", pins: pinStore.getAll() });
+			notifyOrLog(ctx, `已解除锚点 [${removed.pinId}]（将在下一次 C2 压缩生效，历史缓存保持不变）。`, "info");
+		},
 	});
 
 	return {
-		summary,
-		firstKeptEntryId: event.preparation.firstKeptEntryId,
-		tokensBefore: event.preparation.tokensBefore,
-		estimatedTokensAfter: estimateTextTokens(summary),
-		details: {
-			version: 1,
-			degraded: true,
-			degradedReason: reason,
-			sourceIndex,
-			pinnedAnchors: [...pinnedAnchors],
-			todos: [...todos],
-		},
+		pinStore,
+		breaker,
+		sourceIndexStore,
 	};
 }
 
-function buildFrozenL1Preview(toolName: string, artifactPath: string, lines: readonly string[], bytes: number): string {
-	const normalizedPath = artifactPath.replace(/\\/g, "/");
-	const header = `[L1 输出已落盘冻结 | tool=${toolName} | lines=${lines.length} | bytes=${bytes} | artifact=${normalizedPath}]`;
-	const footer = "[完整输出请使用 read 工具按 offset/limit 分段读取上述 artifact 路径]";
-
-	if (lines.length <= L1_HEAD_LINES + L1_TAIL_LINES) {
-		const truncated = lines.join("\n").slice(0, 2400);
-		return `${header}\n${truncated}\n... [truncated due to byte size: ${bytes} bytes]\n${footer}`;
+function estimateKeptEntriesTokens(entries: readonly SessionEntry[], fromIndex: number): number {
+	let sum = 0;
+	for (let i = Math.max(0, fromIndex); i < entries.length; i++) {
+		const e = entries[i];
+		if (!e) continue;
+		for (const m of sessionEntryToContextMessages(e)) {
+			sum += estimateTextTokens(extractVisibleNonThinkingText(m));
+		}
 	}
+	return sum;
+}
 
-	const head = lines.slice(0, L1_HEAD_LINES).join("\n");
-	const tail = lines.slice(-L1_TAIL_LINES).join("\n");
-	const omitted = lines.length - L1_HEAD_LINES - L1_TAIL_LINES;
-
+function buildC2SummarizerInstructions(
+	todos: readonly TodoItem[],
+	activeSkills: readonly Pick<ActiveSkillRecord, "name" | "description">[],
+): string {
 	return [
-		header,
-		`--- HEAD (${L1_HEAD_LINES} lines) ---`,
-		head,
-		`--- OMITTED (${omitted} lines) ---`,
-		`--- TAIL (${L1_TAIL_LINES} lines) ---`,
-		tail,
-		footer,
-	].join("\n");
-}
-
-function persistRawArtifact(artifactsDir: string, sessionId: string, toolCallId: string, fullText: string): string {
-	const sessionDir = join(artifactsDir, sanitizeSegment(sessionId));
-	mkdirSync(sessionDir, { recursive: true });
-	const artifactPath = join(sessionDir, `${sanitizeSegment(toolCallId)}.txt`);
-	if (!existsSync(artifactPath)) {
-		writeFileSync(artifactPath, fullText, "utf8");
-	}
-	return artifactPath;
-}
-
-function collectProvenanceFromToolCall(
-	toolName: string,
-	args: Record<string, unknown>,
-	readFiles: Set<string>,
-	modifiedFiles: Set<string>,
-	urls: Set<string>,
-	pdfPages: Set<string>,
-): void {
-	const pathArg =
-		typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
-
-	if (pathArg) {
-		if (toolName === "write" || toolName === "edit") {
-			modifiedFiles.add(pathArg);
-		} else if (toolName === "read" || toolName === "analyze_visual") {
-			readFiles.add(pathArg);
-		}
-		if (pathArg.toLowerCase().endsWith(".pdf")) {
-			if (typeof args.page === "number" || typeof args.page === "string") {
-				pdfPages.add(`${pathArg}#p${args.page}`);
-			} else if (Array.isArray(args.page_range) && args.page_range.length >= 2) {
-				pdfPages.add(`${pathArg}#p${args.page_range[0]}-p${args.page_range[1]}`);
-			}
-		}
-	}
-
-	if (typeof args.url === "string" && /^https?:\/\//i.test(args.url)) {
-		urls.add(args.url);
-	}
-}
-
-function collectProvenanceFromText(
-	text: string,
-	urls: Set<string>,
-	pdfPages: Set<string>,
-	artifacts: Set<string>,
-): void {
-	const artifactMatches = text.matchAll(/artifact=([^\s\]|]+)/g);
-	for (const match of artifactMatches) {
-		if (match[1]) artifacts.add(match[1]);
-	}
-
-	const l2Matches = text.matchAll(/完整内容见:\s*([^\s\]|]+)/g);
-	for (const match of l2Matches) {
-		if (match[1]) artifacts.add(match[1]);
-	}
-
-	const externalSourceMatches = text.matchAll(/<external_content\s+source="(https?:\/\/[^"]+)"/gi);
-	for (const match of externalSourceMatches) {
-		if (match[1]) urls.add(match[1]);
-	}
-
-	const pdfCitationMatches = text.matchAll(/([^\s[\]()'"]+\.pdf#p\d+(?:-p?\d+)?)/gi);
-	for (const match of pdfCitationMatches) {
-		if (match[1]) pdfPages.add(match[1]);
-	}
-}
-
-function formatSourceIndexXml(index: SourceIndex): string {
-	const lines = ["<source_index>"];
-	lines.push(`read_files: ${index.readFiles.length > 0 ? index.readFiles.join(", ") : "(none)"}`);
-	lines.push(`modified_files: ${index.modifiedFiles.length > 0 ? index.modifiedFiles.join(", ") : "(none)"}`);
-	lines.push(`urls: ${index.urls.length > 0 ? index.urls.join(", ") : "(none)"}`);
-	lines.push(`pdf_pages: ${index.pdfPages.length > 0 ? index.pdfPages.join(", ") : "(none)"}`);
-	lines.push(`artifacts: ${index.artifacts.length > 0 ? index.artifacts.join(", ") : "(none)"}`);
-	if (index.failedCommands.length > 0) {
-		lines.push("failed_commands:");
-		for (const item of index.failedCommands) {
-			const codePart = item.exitCode !== undefined ? ` (exit=${item.exitCode})` : "";
-			lines.push(`  - [${item.tool}]${codePart} ${item.summary}`);
-		}
-	} else {
-		lines.push("failed_commands: (none)");
-	}
-	lines.push("</source_index>");
-	return lines.join("\n");
-}
-
-function extractArtifactPathFromText(text: string): string | undefined {
-	const match = text.match(/artifact=([^\s\]|]+)/);
-	return match?.[1];
-}
-
-function extractExitCode(text: string): number | undefined {
-	const match = text.match(/exit(?:ed with)? code\s+(-?\d+)/i);
-	if (!match) return undefined;
-	const parsed = Number.parseInt(match[1], 10);
-	return Number.isNaN(parsed) ? undefined : parsed;
-}
-
-function extractTextContent(blocks: ReadonlyArray<{ type: string; text?: string }>): string {
-	const parts: string[] = [];
-	for (const block of blocks) {
-		if (block.type === "text" && typeof block.text === "string") {
-			parts.push(block.text);
-		}
-	}
-	return parts.join("\n");
-}
-
-function extractAgentMessagePlainText(msg: AgentMessage): string {
-	switch (msg.role) {
-		case "user":
-			return typeof msg.content === "string" ? msg.content : extractTextContent(msg.content);
-		case "assistant": {
-			const parts: string[] = [];
-			for (const block of msg.content) {
-				if (block.type === "text") parts.push(block.text);
-				else if (block.type === "toolCall")
-					parts.push(`[toolCall:${block.name}] ${JSON.stringify(block.arguments)}`);
-			}
-			return parts.join("\n");
-		}
-		case "toolResult":
-			return `[toolResult:${msg.toolName}] ${extractTextContent(msg.content)}`;
-		case "custom":
-			return typeof msg.content === "string" ? msg.content : extractTextContent(msg.content);
-		case "compactionSummary":
-		case "branchSummary":
-			return msg.summary;
-		case "bashExecution":
-			return `${msg.command}\n${msg.output}`;
-		default:
-			return "";
-	}
-}
-
-function buildSnippet(text: string, matchIndex: number, maxLength: number): string {
-	const singleLine = text.replace(/\s+/g, " ").trim();
-	if (singleLine.length <= maxLength) return singleLine;
-	const safeIndex = Math.max(0, Math.min(matchIndex, singleLine.length - 1));
-	const half = Math.floor(maxLength / 2);
-	const start = Math.max(0, safeIndex - half);
-	const end = Math.min(singleLine.length, start + maxLength);
-	const prefix = start > 0 ? "..." : "";
-	const suffix = end < singleLine.length ? "..." : "";
-	return `${prefix}${singleLine.slice(start, end)}${suffix}`;
-}
-
-function isFidelityDetails(value: unknown): value is FidelityCompactionDetails {
-	if (!isPlainRecord(value)) return false;
-	return value.version === 1 && isPlainRecord(value.sourceIndex);
-}
-
-function isValidPinnedAnchor(value: unknown): value is PinnedAnchor {
-	if (!isPlainRecord(value)) return false;
-	return typeof value.id === "string" && typeof value.text === "string" && typeof value.pinnedAt === "string";
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function normalizeStringHeaders(
-	headers: Record<string, string | null | undefined> | undefined,
-): Record<string, string> | undefined {
-	if (!headers) return undefined;
-	const out: Record<string, string> = {};
-	for (const [key, value] of Object.entries(headers)) {
-		if (typeof value === "string") {
-			out[key] = value;
-		}
-	}
-	return out;
+		"请使用中文对历史对话生成任务感知的结构化摘要，严格且仅包含以下 5 个二级标题区块：",
+		"## Goal",
+		"## Constraints",
+		"## Decisions",
+		"## Failed Attempts",
+		"## Next Steps",
+		"注意：保留所有精确数值、文件路径、错误原因与用户否定过的尝试；无需重复抄写完整的 TODO 或 Skill 原文（系统会在摘要下方确定性挂载外置快照）。",
+		todos.length > 0 ? `当前活跃任务参考：${todos.map((t) => `[${t.status}] ${t.title}`).join("; ")}` : "",
+		activeSkills.length > 0 ? `当前活跃 Skills：${activeSkills.map((s) => s.name).join(", ")}` : "",
+	]
+		.filter(Boolean)
+		.join("\n");
 }
 
 function sanitizeSegment(value: string): string {
