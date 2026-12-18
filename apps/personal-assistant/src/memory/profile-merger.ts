@@ -121,7 +121,10 @@ export class ProfileMerger {
 	 * - `explicit` facts merge directly (and auto-unsuppress matching `suppressed.yaml` entries!).
 	 * - `CLOSURE_EVENT` archives active goal items and closes pending candidates in `profile_candidates`!
 	 */
-	processExtractedSignals(signals: readonly VerifiedProfileSignal[], now = new Date()): Promise<MergeOperationSummary> {
+	processExtractedSignals(
+		signals: readonly VerifiedProfileSignal[],
+		now = new Date(),
+	): Promise<MergeOperationSummary> {
 		return this.enqueueSerial(async () => {
 			const lockRes = this.writerLock.acquireOrPassiveTakeover();
 			if (lockRes.kind !== "writer") {
@@ -344,7 +347,10 @@ export class ProfileMerger {
 
 			const w = this.profileStore.writeSlotOptimistic(input.slotKey, items, diskSha256);
 			if (!w.written) {
-				throw new AssistantError("LOCK_TIMEOUT", `写入画像槽位 ${input.slotKey} 发生并发冲突（${w.reason}），请重试。`);
+				throw new AssistantError(
+					"LOCK_TIMEOUT",
+					`写入画像槽位 ${input.slotKey} 发生并发冲突（${w.reason}），请重试。`,
+				);
 			}
 			touchedPaths.add(w.filePath);
 			this.stateDb.recordProfileMutation(mutation);
@@ -354,7 +360,11 @@ export class ProfileMerger {
 			for (const p of evict.touchedPaths) touchedPaths.add(p);
 
 			if (this.enableGitCommit && touchedPaths.size > 0) {
-				commitKnowledgePaths(this.knowledgeDir, [...touchedPaths], `chore(memory): manual ${mutation.op} ${finalItem.item_id}`);
+				commitKnowledgePaths(
+					this.knowledgeDir,
+					[...touchedPaths],
+					`chore(memory): manual ${mutation.op} ${finalItem.item_id}`,
+				);
 			}
 
 			return { item: finalItem, mutation, warnings };
@@ -381,7 +391,11 @@ export class ProfileMerger {
 				throw new AssistantError("LOCK_TIMEOUT", `锁定画像条目冲突（${w.reason}）。`);
 			}
 			if (this.enableGitCommit) {
-				commitKnowledgePaths(this.knowledgeDir, [w.filePath], `chore(memory): ${locked ? "lock" : "unlock"} ${itemId}`);
+				commitKnowledgePaths(
+					this.knowledgeDir,
+					[w.filePath],
+					`chore(memory): ${locked ? "lock" : "unlock"} ${itemId}`,
+				);
 			}
 			return cloneProfileItem(target);
 		});
@@ -475,7 +489,12 @@ export class ProfileMerger {
 
 			if (targetMut.op === "ADD") {
 				const expectedAfter = targetMut.afterJson ? (JSON.parse(targetMut.afterJson) as ProfileItem) : undefined;
-				if (!currentItem || !expectedAfter || currentItem.content !== expectedAfter.content || currentItem.scope !== expectedAfter.scope) {
+				if (
+					!currentItem ||
+					!expectedAfter ||
+					currentItem.content !== expectedAfter.content ||
+					currentItem.scope !== expectedAfter.scope
+				) {
 					throw new AssistantError(
 						"FILE_STALE_READ",
 						`一致性校验拦截：条目 "${targetMut.itemId}" 在记录 ${targetMut.mutationId} 之后已被后续操作修改或删除，请先撤销更新的变更或改用 /memory edit|delete。`,
@@ -501,7 +520,13 @@ export class ProfileMerger {
 			} else if (targetMut.op === "UPDATE") {
 				const expectedAfter = targetMut.afterJson ? (JSON.parse(targetMut.afterJson) as ProfileItem) : undefined;
 				const beforeItem = targetMut.beforeJson ? (JSON.parse(targetMut.beforeJson) as ProfileItem) : undefined;
-				if (!currentItem || !expectedAfter || !beforeItem || currentItem.content !== expectedAfter.content || currentItem.scope !== expectedAfter.scope) {
+				if (
+					!currentItem ||
+					!expectedAfter ||
+					!beforeItem ||
+					currentItem.content !== expectedAfter.content ||
+					currentItem.scope !== expectedAfter.scope
+				) {
 					throw new AssistantError(
 						"FILE_STALE_READ",
 						`一致性校验拦截：条目 "${targetMut.itemId}" 当前值与 ${targetMut.mutationId} 的 after 快照不一致，已拒绝覆盖。请先撤销后续变更或使用 /memory edit。`,
@@ -617,7 +642,8 @@ export class ProfileMerger {
 			// Find matching / conflicting item in the same slot + scope
 			const matchIdx = items.findIndex((it) => {
 				const sameText = normalizeProfileComparisonText(it.content) === normIncoming;
-				const highOverlap = computeTextOverlapScore(normIncoming, normalizeProfileComparisonText(it.content)) >= 0.65;
+				const highOverlap =
+					computeTextOverlapScore(normIncoming, normalizeProfileComparisonText(it.content)) >= 0.65;
 				const sameScope = normalizeProfileComparisonText(it.scope) === normScope;
 				return sameText || (highOverlap && sameScope);
 			});

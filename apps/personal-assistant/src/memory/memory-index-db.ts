@@ -20,11 +20,7 @@ import {
 	unitL2DistanceToCosine,
 } from "../rag/sqlite-vec-engine.ts";
 import { CURRENT_SCHEMA_VERSIONS, DEFAULT_EMBEDDING_DIM } from "../runtime/schema-version.ts";
-import type {
-	EpisodeMemoryEvent,
-	EpisodeRawPointer,
-	EventStore,
-} from "./event-store.ts";
+import type { EpisodeMemoryEvent, EpisodeRawPointer, EventStore } from "./event-store.ts";
 import type { SuppressedVectorBackend } from "./profile-merger.ts";
 import type { ProfileSlotKey, SuppressedItem } from "./profile-store.ts";
 
@@ -131,6 +127,10 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 
 	isSqliteVecLoaded(): boolean {
 		return this.vecAvailable;
+	}
+
+	getDbPath(): string {
+		return this.dbPath;
 	}
 
 	getIgnoredLateEventsCount(): number {
@@ -389,9 +389,9 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 			this.setMeta("last_replayed_line", String(item.lineNumber));
 		}
 
-		const activeRows = this.db
-			.prepare(`SELECT root_id FROM episode_cards WHERE status = 'active'`)
-			.all() as Array<{ root_id: string }>;
+		const activeRows = this.db.prepare(`SELECT root_id FROM episode_cards WHERE status = 'active'`).all() as Array<{
+			root_id: string;
+		}>;
 		const activeIds = activeRows.map((r) => r.root_id);
 		const embeddedCards = await this.embedActiveCards(activeIds);
 
@@ -630,7 +630,8 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 			if (!degraded) {
 				const passesCosine = cos !== undefined && cos >= cosineFloor;
 				const passesLexicalBypass =
-					ftsRank !== undefined && hasDeterministicLexicalAnchorMatch(card, plan.quotedPhrases, plan.codeOrPathIdentifiers, rawQuery);
+					ftsRank !== undefined &&
+					hasDeterministicLexicalAnchorMatch(card, plan.quotedPhrases, plan.codeOrPathIdentifiers, rawQuery);
 				if (!passesCosine && !passesLexicalBypass) {
 					continue;
 				}
@@ -703,7 +704,9 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 			}
 			const extracted = extractBranchRangeAlongParentChain(sessionFile, ptr.start_entry_id, ptr.end_entry_id);
 			if (extracted) {
-				slices.push(`--- [Session: ${ptr.session_id} (${ptr.start_entry_id}..${ptr.end_entry_id})] ---\n${extracted}`);
+				slices.push(
+					`--- [Session: ${ptr.session_id} (${ptr.start_entry_id}..${ptr.end_entry_id})] ---\n${extracted}`,
+				);
 			}
 		}
 
@@ -744,9 +747,7 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 	/** List active M2 card IDs whose `raw_pointers` reference `sessionId` (for `/sessions delete` impact preview). */
 	findCardIdsReferencingSession(sessionId: string): string[] {
 		const active = this.listCards({ includeInactive: false });
-		return active
-			.filter((c) => c.rawPointers.some((p) => p.session_id === sessionId))
-			.map((c) => c.rootId);
+		return active.filter((c) => c.rawPointers.some((p) => p.session_id === sessionId)).map((c) => c.rootId);
 	}
 
 	// -------------------------------------------------------------------------
@@ -758,9 +759,9 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 		content: string,
 		threshold: number,
 	): Promise<{ matchedSupId: string | null; cosine: number; offline: boolean }> {
-		const slotRows = this.db
-			.prepare(`SELECT sup_id FROM suppressed_meta WHERE slot_key = ?`)
-			.all(slotKey) as Array<{ sup_id: string }>;
+		const slotRows = this.db.prepare(`SELECT sup_id FROM suppressed_meta WHERE slot_key = ?`).all(slotKey) as Array<{
+			sup_id: string;
+		}>;
 		if (slotRows.length === 0) {
 			return { matchedSupId: null, cosine: 0, offline: false };
 		}
@@ -974,13 +975,7 @@ export class MemoryIndexDatabase implements SuppressedVectorBackend {
 }
 
 function buildEpisodeEmbeddingText(card: MaterializedEpisodeCard): string {
-	return [
-		card.contextPrefix,
-		card.topic,
-		card.summary,
-		card.decisions.join("; "),
-		card.openLoops.join("; "),
-	]
+	return [card.contextPrefix, card.topic, card.summary, card.decisions.join("; "), card.openLoops.join("; ")]
 		.filter(Boolean)
 		.join("\n");
 }

@@ -81,7 +81,7 @@ const STOPWORDS = new Set([
 	"that",
 ]);
 
-const CODE_OR_PATH_IDENTIFIER_REGEX = /[A-Za-z0-9]+(?:[_./\\-][A-Za-z0-9]+)+/g;
+const CODE_OR_PATH_IDENTIFIER_REGEX = /[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)+/g;
 
 /**
  * Segment mixed Chinese/English/code text into space-delimited FTS5 shadow tokens using `Intl.Segmenter("zh-CN")`,
@@ -151,7 +151,9 @@ export function buildSafeOrFtsMatchQuery(rawQuery: string): SafeFtsQueryPlan {
 		qm = quoteRegex.exec(trimmed);
 	}
 
-	const codeOrPathIdentifiers = [...new Set((trimmed.match(CODE_OR_PATH_IDENTIFIER_REGEX) ?? []).map((s) => s.toLowerCase()))];
+	const codeOrPathIdentifiers = [
+		...new Set((trimmed.match(CODE_OR_PATH_IDENTIFIER_REGEX) ?? []).map((s) => s.toLowerCase())),
+	];
 
 	const termsSet = new Set<string>();
 	for (const id of codeOrPathIdentifiers) {

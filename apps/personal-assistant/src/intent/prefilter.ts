@@ -14,7 +14,11 @@ export const INTENT_HEAD_TAIL_CHAR_CAP = 500;
 export type PrefilterDecision =
 	| {
 			kind: "fast_path";
-			reason: "system_slash_command" | "empty_template_or_skill_args" | "pure_attachment_no_text" | "non_human_source";
+			reason:
+				| "system_slash_command"
+				| "empty_template_or_skill_args"
+				| "pure_attachment_no_text"
+				| "non_human_source";
 	  }
 	| {
 			kind: "evaluate_llm";
@@ -73,9 +77,7 @@ export function prefilterAndPrepareIntentInput(input: PrefilterInput): Prefilter
 	}
 
 	// Remove pure `[附带图片已保存至: ...]` placeholders when checking if there is any natural language text
-	const strippedImagePlaceholders = candidateText
-		.replace(/\[附带(?:剪贴板)?图片已保存至:[^\]]*\]/g, "")
-		.trim();
+	const strippedImagePlaceholders = candidateText.replace(/\[附带(?:剪贴板)?图片已保存至:[^\]]*\]/g, "").trim();
 	if (strippedImagePlaceholders.length === 0) {
 		return { kind: "fast_path", reason: "pure_attachment_no_text" };
 	}
@@ -97,7 +99,10 @@ export function prefilterAndPrepareIntentInput(input: PrefilterInput): Prefilter
 	const slicedChars = sanitizeAndSliceIntentUserText(strippedImagePlaceholders, INTENT_HEAD_TAIL_CHAR_CAP);
 	const remainingForUser = Math.min(
 		INTENT_USER_INPUT_MAX_TOKENS,
-		Math.max(40, INTENT_TOTAL_CLIENT_MAX_TOKENS - INTENT_OUTPUT_RESERVE_TOKENS - fixedTokens - fittedSnap.finalTokens),
+		Math.max(
+			40,
+			INTENT_TOTAL_CLIENT_MAX_TOKENS - INTENT_OUTPUT_RESERVE_TOKENS - fixedTokens - fittedSnap.finalTokens,
+		),
 	);
 	const fittedUser = truncateHeadTailByTokens(slicedChars, remainingForUser);
 

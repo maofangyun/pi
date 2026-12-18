@@ -72,7 +72,10 @@ export class ProfileCandidatePool {
 	}
 
 	/** Screen Top-10 most similar `pending` candidates in the same `slotKey` so LLM merge context never explodes. */
-	screenTop10Candidates(slotKey: ProfileSlotKey, incomingContent: string): Array<{ candidate: ProfileCandidateRow; score: number }> {
+	screenTop10Candidates(
+		slotKey: ProfileSlotKey,
+		incomingContent: string,
+	): Array<{ candidate: ProfileCandidateRow; score: number }> {
 		const normIncoming = normalizeProfileComparisonText(incomingContent);
 		const pending = this.stateDb.listProfileCandidates({ slotKey, status: "pending" });
 		return pending
@@ -171,7 +174,9 @@ export class ProfileCandidatePool {
 	}
 
 	/** Check deterministic promotion gate: `distinct_sessions >= 3` AND `(lastSeenAt - firstSeenAt) >= 2 days`. */
-	meetsPromotionGate(candidate: Pick<ProfileCandidateRow, "distinctSessions" | "firstSeenAt" | "lastSeenAt" | "status">): boolean {
+	meetsPromotionGate(
+		candidate: Pick<ProfileCandidateRow, "distinctSessions" | "firstSeenAt" | "lastSeenAt" | "status">,
+	): boolean {
 		if (candidate.status === "closed" || candidate.status === "suppressed") return false;
 		if (candidate.distinctSessions < this.policy.promoteMinSessions) return false;
 		const firstMs = Date.parse(candidate.firstSeenAt);

@@ -100,7 +100,11 @@ export function normalizeHeadingAnchor(heading: string): string {
  * into canonical forward-slash workspace-relative path.
  */
 export function canonicalizeWorkspaceCitationPath(rawPath: string): string {
-	let p = rawPath.trim().replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+	let p = rawPath
+		.trim()
+		.replace(/\\/g, "/")
+		.replace(/^\.\/+/, "")
+		.replace(/^\/+/, "");
 	const low = p.toLowerCase();
 	if (low.startsWith("notes/")) {
 		p = `knowledge/${p}`;
@@ -158,16 +162,24 @@ export function verifyAnswerCitations(
 
 	// Pre-index active-branch `SourceIndexEntry` items for O(1) lookup
 	const entriesByNormPath = new Map<string, SourceIndexEntry[]>();
-	const allowedMemoryIds = new Set<string>(ctx.frozenMemoryTocIds ? [...ctx.frozenMemoryTocIds].map((s) => s.toLowerCase()) : []);
+	const allowedMemoryIds = new Set<string>(
+		ctx.frozenMemoryTocIds ? [...ctx.frozenMemoryTocIds].map((s) => s.toLowerCase()) : [],
+	);
 	const allowedUrls = new Set<string>();
 
 	for (const e of entries) {
 		if (e.kind === "memory_card") {
-			allowedMemoryIds.add(e.key.replace(/^memory:/i, "").trim().toLowerCase());
+			allowedMemoryIds.add(
+				e.key
+					.replace(/^memory:/i, "")
+					.trim()
+					.toLowerCase(),
+			);
 		} else if (e.kind === "url") {
 			allowedUrls.add(normalizeUrlKey(e.key));
 		} else {
-			const normAbs = e.normalizedPath ?? normalizeWindowsPath(canonicalizeWorkspaceCitationPath(e.key), ctx.workspaceRoot);
+			const normAbs =
+				e.normalizedPath ?? normalizeWindowsPath(canonicalizeWorkspaceCitationPath(e.key), ctx.workspaceRoot);
 			const list = entriesByNormPath.get(normAbs) ?? [];
 			list.push(e);
 			entriesByNormPath.set(normAbs, list);
@@ -183,7 +195,12 @@ export function verifyAnswerCitations(
 	const citedValidRelPaths: string[] = [];
 	const verifiedSpans = new Set<string>();
 
-	const verifyFileAndFragment = (fullLabel: string, rawPathPart: string, rawFragment: string | undefined, requireInSourceIndex: boolean) => {
+	const verifyFileAndFragment = (
+		fullLabel: string,
+		rawPathPart: string,
+		rawFragment: string | undefined,
+		requireInSourceIndex: boolean,
+	) => {
 		const canonRel = canonicalizeWorkspaceCitationPath(rawPathPart);
 		const canonRelLow = canonRel.toLowerCase();
 		const absPath = resolve(ctx.workspaceRoot, canonRel);
@@ -306,7 +323,9 @@ export function verifyAnswerCitations(
 
 		// A single `[来源: ref1; ref2]` may list multiple semicolon/comma-separated items
 		const items = inner
-			.split(/[;；,，]\s*(?=(?:https?:\/\/|memory:|evt-|notes\/|knowledge\/|raw_docs\/|evidence\/|experience\/|[A-Za-z]:\/))/i)
+			.split(
+				/[;；,，]\s*(?=(?:https?:\/\/|memory:|evt-|notes\/|knowledge\/|raw_docs\/|evidence\/|experience\/|[A-Za-z]:\/))/i,
+			)
 			.map((s) => s.trim())
 			.filter(Boolean);
 
@@ -395,9 +414,7 @@ export function verifyAnswerCitations(
 	}
 
 	const warningBanner =
-		failures.length > 0
-			? `[引用核验警告: ${failures.map((f) => `${f.citation} (${f.reason})`).join("；")}]`
-			: null;
+		failures.length > 0 ? `[引用核验警告: ${failures.map((f) => `${f.citation} (${f.reason})`).join("；")}]` : null;
 
 	return {
 		ok: failures.length === 0,
@@ -424,10 +441,7 @@ export interface AttachCitationVerifierOptions {
  * - Never mutates persisted `event.message` and never triggers LLM retry!
  * - Emits TUI `[引用核验警告: ...]` notification and appends `turn_meta` audit record.
  */
-export function attachCitationVerifierModule(
-	pi: ExtensionAPI,
-	options: AttachCitationVerifierOptions,
-): void {
+export function attachCitationVerifierModule(pi: ExtensionAPI, options: AttachCitationVerifierOptions): void {
 	pi.on("turn_end", (event, ctx) => {
 		if (event.message.role !== "assistant") return undefined;
 		const assistant = event.message as AssistantMessage;
@@ -465,7 +479,11 @@ export function attachCitationVerifierModule(
 }
 
 function normalizeUrlKey(rawUrl: string): string {
-	return rawUrl.trim().replace(/[).,;]+$/, "").replace(/\/+$/, "").toLowerCase();
+	return rawUrl
+		.trim()
+		.replace(/[).,;]+$/, "")
+		.replace(/\/+$/, "")
+		.toLowerCase();
 }
 
 function findCaseInsensitiveRecordValue<T>(

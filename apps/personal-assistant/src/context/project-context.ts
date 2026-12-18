@@ -8,8 +8,8 @@ import {
 	type ExtensionAPI,
 	getAgentDir,
 	loadSkillsFromDir,
-	parseFrontmatter,
 	ProjectTrustStore,
+	parseFrontmatter,
 	type SessionEntry,
 	type Skill,
 	stripFrontmatter,
@@ -504,7 +504,11 @@ export function attachProjectContextModule(
 		oversizedWarnings: [],
 	};
 
-	const refreshForSession = (cwd: string, branchEntries: readonly SessionEntry[], notifyUi?: (msg: string, level: "info" | "warning" | "error") => void) => {
+	const refreshForSession = (
+		cwd: string,
+		branchEntries: readonly SessionEntry[],
+		notifyUi?: (msg: string, level: "info" | "warning" | "error") => void,
+	) => {
 		const agentsRes = loadTrustedProjectAgentsContext({
 			cwd,
 			workspaceRoot: runtime.workspace.root,
@@ -569,9 +573,7 @@ export function attachProjectContextModule(
 		const rawPath = typeof event.input.path === "string" ? event.input.path : undefined;
 		if (!rawPath) return;
 		const normRead = normalizeWindowsPath(rawPath, ctx.cwd);
-		const matchedSkill = currentSkillResolution.skills.find(
-			(s) => normalizeWindowsPath(s.filePath) === normRead,
-		);
+		const matchedSkill = currentSkillResolution.skills.find((s) => normalizeWindowsPath(s.filePath) === normRead);
 		if (matchedSkill) {
 			const updated = activeSkills.activate({
 				name: matchedSkill.name,

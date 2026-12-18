@@ -129,7 +129,9 @@ export function createHttpCloudRerankInvoker(params: {
 			};
 			if (!Array.isArray(json.results)) return [];
 			return json.results
-				.filter((r): r is { index: number; relevance_score?: number; score?: number } => typeof r.index === "number")
+				.filter(
+					(r): r is { index: number; relevance_score?: number; score?: number } => typeof r.index === "number",
+				)
 				.map((r) => ({
 					index: r.index,
 					score: Number(r.relevance_score ?? r.score ?? 0),
@@ -415,8 +417,7 @@ export class HybridRetriever {
 		}
 
 		// Step 1 + 2: FTS5 Top-30 + `sqlite-vec` Top-30
-		const bm25Hits =
-			requestedMode === "vector" ? [] : this.db.searchFtsBm25(options.query, bm25TopN, options.filter);
+		const bm25Hits = requestedMode === "vector" ? [] : this.db.searchFtsBm25(options.query, bm25TopN, options.filter);
 
 		let vectorHits: ScoredKnowledgeChunk[] = [];
 		if (requestedMode !== "bm25" && !degraded) {
@@ -483,7 +484,10 @@ export class HybridRetriever {
 			candidates.length > 1;
 
 		if (shouldTryRerank && this.rerankInvoker) {
-			const timeoutMs = Math.min(HARD_RERANK_TIMEOUT_MS, Math.max(200, options.rerankTimeoutMs ?? HARD_RERANK_TIMEOUT_MS));
+			const timeoutMs = Math.min(
+				HARD_RERANK_TIMEOUT_MS,
+				Math.max(200, options.rerankTimeoutMs ?? HARD_RERANK_TIMEOUT_MS),
+			);
 			try {
 				const reranked = await withHardTimeout(
 					this.rerankInvoker({

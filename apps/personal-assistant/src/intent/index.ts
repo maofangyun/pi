@@ -69,16 +69,6 @@ export function attachIntentRouterModule(
 	let currentStatusBadge: "ok" | "warming" | "degraded" | undefined;
 	let latestMergedUntrusted = false;
 
-	const findLatestUserEntryId = (branch: readonly SessionEntry[]): string | undefined => {
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const e = branch[i];
-			if (e && e.type === "message" && e.message.role === "user") {
-				return e.id;
-			}
-		}
-		return undefined;
-	};
-
 	const markUserEntryReviewedByIntentRouter = (sessionId: string, userEntryId: string | undefined) => {
 		if (!userEntryId || !options.stateDb) return;
 		if (!options.stateDb.isMemoryEnabled()) return;

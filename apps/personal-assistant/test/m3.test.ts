@@ -40,10 +40,7 @@ import {
 } from "../src/memory/profile-extractor.ts";
 import { ProfileMerger } from "../src/memory/profile-merger.ts";
 import { attachProfileRevokeTool } from "../src/memory/profile-revoke.ts";
-import {
-	ProfileStore,
-	validateProfileItemTokenLengths,
-} from "../src/memory/profile-store.ts";
+import { ProfileStore, validateProfileItemTokenLengths } from "../src/memory/profile-store.ts";
 import { chunkKnowledgeDocument } from "../src/rag/chunker.ts";
 import { verifyAnswerCitations } from "../src/rag/citation-verifier.ts";
 import { KnowledgeDatabase, refreshNotesIndexMarkdown } from "../src/rag/knowledge-db.ts";
@@ -103,7 +100,11 @@ describe("M3.1 1A M1 Core User Profile: YAML Store, Extraction Rules, Candidate 
 		expect(() =>
 			validateProfileItemTokenLengths("超长AI抽取画像内容测试。".repeat(20), "全局", "ai_extracted"),
 		).toThrowError(expect.objectContaining({ code: "CONFIG_INVALID" }));
-		const manualWarn = validateProfileItemTokenLengths("用户手工编写的超长详细背景说明。".repeat(15), "全局", "user_manual");
+		const manualWarn = validateProfileItemTokenLengths(
+			"用户手工编写的超长详细背景说明。".repeat(15),
+			"全局",
+			"user_manual",
+		);
 		expect(manualWarn.warnings.length).toBeGreaterThan(0);
 
 		// 2. Optimistic disk sha256 conflict detection
@@ -528,7 +529,9 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 					timestamp: "2026-09-10T10:00:00Z",
 					topic: "CSV 导出流水线重构",
 					summary: "确定使用流式写出并统一错误码 ERR_CSV_9981。",
-					context_prefix: buildEpisodeContextPrefix("2026-09-10T10:00:00Z", "CSV 导出流水线重构", ["ERR_CSV_9981"]),
+					context_prefix: buildEpisodeContextPrefix("2026-09-10T10:00:00Z", "CSV 导出流水线重构", [
+						"ERR_CSV_9981",
+					]),
 					confidence: "verified",
 					decisions: ["采用流式导出"],
 					open_loops: ["待补齐超大表压测"],
@@ -589,7 +592,9 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 					timestamp: "2026-11-25T10:00:00Z",
 					topic: "Docker 沙箱网络隔离终版决策",
 					summary: "最终决定强制 --network=none 默认禁网。",
-					context_prefix: buildEpisodeContextPrefix("2026-11-25T10:00:00Z", "Docker 沙箱网络隔离终版决策", ["Docker"]),
+					context_prefix: buildEpisodeContextPrefix("2026-11-25T10:00:00Z", "Docker 沙箱网络隔离终版决策", [
+						"Docker",
+					]),
 					confidence: "verified",
 					decisions: ["强制 --network=none"],
 					open_loops: [],
@@ -661,7 +666,9 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 			// Includes >60d old alpha card `e1Id` (no 30d limit for current project) + at most 2 external beta cards!
 			const toc = memDb.compileMemoryToc("d:/proj/alpha", 8, 400, { now });
 			expect(toc).toContain(e1Id);
-			const betaLinesInToc = toc.split("\n").filter((l) => l.includes("[beta]") || l.includes("Docker") || l.includes("Beta"));
+			const betaLinesInToc = toc
+				.split("\n")
+				.filter((l) => l.includes("[beta]") || l.includes("Docker") || l.includes("Beta"));
 			expect(betaLinesInToc.length).toBeLessThanOrEqual(2);
 
 			// Verify `memory_search`: semantic hit returns active `e4Id` (never superseded `e3Id`!)
@@ -688,7 +695,12 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 				join(paths.sessionsDir, "sess-tree.jsonl"),
 				[
 					JSON.stringify({ type: "session", id: "sess-tree", timestamp: "2026-09-10T09:59:00Z" }),
-					JSON.stringify({ type: "message", id: "u1", parentId: null, message: { role: "user", content: "主干起点需求" } }),
+					JSON.stringify({
+						type: "message",
+						id: "u1",
+						parentId: null,
+						message: { role: "user", content: "主干起点需求" },
+					}),
 					JSON.stringify({
 						type: "message",
 						id: "abandoned_branch_node",
@@ -755,7 +767,11 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 					id: uid,
 					parentId: i === 1 ? null : `a-${i - 1}`,
 					timestamp: "2026-11-28T10:00:00Z",
-					message: { role: "user", content: `第 ${i} 轮讨论：${"架构细节与参数校验规则说明。".repeat(80)}`, timestamp: i } as AgentMessage,
+					message: {
+						role: "user",
+						content: `第 ${i} 轮讨论：${"架构细节与参数校验规则说明。".repeat(80)}`,
+						timestamp: i,
+					} as AgentMessage,
 				} as unknown as SessionEntry);
 				longBranch.push({
 					type: "message",
@@ -806,7 +822,12 @@ describe("M3.2 1A M2 Episodic Memory, Dual-Pool TOC, Hybrid memory_search / memo
 			const sampleJsonl = (sid: string) =>
 				[
 					JSON.stringify({ type: "session", id: sid, timestamp: "2026-11-28T07:00:00Z" }),
-					JSON.stringify({ type: "message", id: "u1", parentId: null, message: { role: "user", content: "测试启动巡检补蒸馏" } }),
+					JSON.stringify({
+						type: "message",
+						id: "u1",
+						parentId: null,
+						message: { role: "user", content: "测试启动巡检补蒸馏" },
+					}),
 					JSON.stringify({
 						type: "message",
 						id: "a1",
@@ -893,7 +914,10 @@ describe("M3.3 1A + [1B] Hybrid RAG, Immediate Post-Write FTS5 Sync, Note Change
 			{ length: 90 },
 			(_, i) => `| 科目_${i} | 研发中心长名称成本归集说明_${i} | ${(i * 128.5).toFixed(2)} | 已核对无误 |`,
 		).join("\n");
-		const hugeCodeLines = Array.from({ length: 110 }, (_, i) => `def compute_metric_${i}(row): return row["amount"] * 1.0${i}`).join("\n");
+		const hugeCodeLines = Array.from(
+			{ length: 110 },
+			(_, i) => `def compute_metric_${i}(row): return row["amount"] * 1.0${i}`,
+		).join("\n");
 		const parsedMd = parseMarkdownOrTextContent({
 			rawText: [
 				"---",
@@ -919,10 +943,14 @@ describe("M3.3 1A + [1B] Hybrid RAG, Immediate Post-Write FTS5 Sync, Note Change
 			fallbackDateIso: "2026-11-28T00:00:00Z",
 		});
 		const chunks = chunkKnowledgeDocument(parsedMd);
-		expect(chunks.some((c) => c.contentRaw.includes("[表格续块 2/") && c.contentRaw.includes("| 科目 | 说明 | 金额 | 状态 |"))).toBe(
+		expect(
+			chunks.some(
+				(c) => c.contentRaw.includes("[表格续块 2/") && c.contentRaw.includes("| 科目 | 说明 | 金额 | 状态 |"),
+			),
+		).toBe(true);
+		expect(chunks.some((c) => c.contentRaw.includes("[代码续块 2/") && c.contentRaw.includes("```python"))).toBe(
 			true,
 		);
-		expect(chunks.some((c) => c.contentRaw.includes("[代码续块 2/") && c.contentRaw.includes("```python"))).toBe(true);
 
 		// 3. KnowledgeDatabase: _index.md marker preservation, experience <= 25 direct listing, post-write immediate FTS5 sync deleting old vectors,
 		//    homologous `source_doc` cluster cap `<= ceil(topK/3)`, and Cloud Rerank 3000ms hard timeout fallback!
@@ -1251,8 +1279,14 @@ describe("M3.3 1A + [1B] Hybrid RAG, Immediate Post-Write FTS5 Sync, Note Change
 			// 4. Deterministic Citation Verifier (`<= 5ms`, ignores fenced/inline code, supports path aliases & `#标题` & `#p2-3`)
 			writeFileSync(join(paths.notesDir, "n1.md"), "# 第一篇新笔记\n\n## 核心结论\n\n核验通过。\n", "utf8");
 			writeFileSync(join(paths.rawDocsDir, "spec.pdf"), "%PDF-1.4 spec", "utf8");
-			srcIndex.record({ kind: "note", key: "knowledge/notes/n1.md", op: "read", headings: ["核心结论"] }, paths.root);
-			srcIndex.record({ kind: "raw_doc", key: "evidence/raw_docs/spec.pdf", op: "search", pages: [2, 3, 4], totalPages: 8 }, paths.root);
+			srcIndex.record(
+				{ kind: "note", key: "knowledge/notes/n1.md", op: "read", headings: ["核心结论"] },
+				paths.root,
+			);
+			srcIndex.record(
+				{ kind: "raw_doc", key: "evidence/raw_docs/spec.pdf", op: "search", pages: [2, 3, 4], totalPages: 8 },
+				paths.root,
+			);
 
 			const answerWithCodeFakeCite = [
 				"实测结论如下 [来源: notes/n1.md#核心结论]，详见规范 [来源: raw_docs/spec.pdf#p2-3]。",
@@ -1299,7 +1333,13 @@ describe("M3.3 1A + [1B] Hybrid RAG, Immediate Post-Write FTS5 Sync, Note Change
 		// Seed stale writer.lock (dead PID 999991) + corrupted state.sqlite -> `/doctor --repair` cleans lock & rebuilds state.sqlite!
 		writeFileSync(
 			paths.writerLockFile,
-			JSON.stringify({ pid: 999991, startedAt: "2020-01-01T00:00:00.000Z", acquiredAt: "2020-01-01T00:00:00.000Z", host: "test", version: 1 }),
+			JSON.stringify({
+				pid: 999991,
+				startedAt: "2020-01-01T00:00:00.000Z",
+				acquiredAt: "2020-01-01T00:00:00.000Z",
+				host: "test",
+				version: 1,
+			}),
 			"utf8",
 		);
 		writeFileSync(paths.stateDbPath, "CORRUPTED_SQLITE_BYTES", "utf8");

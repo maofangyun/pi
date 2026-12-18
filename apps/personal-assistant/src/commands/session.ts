@@ -4,8 +4,7 @@
 
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type ExtensionAPI, formatSize, parseSessionEntries, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { AssistantError } from "../errors.ts";
+import { type ExtensionAPI, formatSize, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SessionRow, StateDatabase } from "../runtime/state-db.ts";
 import type { ProcessLivenessChecker } from "../runtime/writer-lock.ts";
 import { isProcessAlive } from "../runtime/writer-lock.ts";
@@ -254,7 +253,11 @@ export function buildActiveBranchTurnHistory(branchEntries: readonly SessionEntr
 						.filter((b): b is { type: "text"; text: string } => b.type === "text")
 						.map((b) => b.text)
 						.join(" ");
-		const preview = text.replace(/<agent_status>[\s\S]*?<\/agent_status>/g, "").replace(/\s+/g, " ").trim().slice(0, 72);
+		const preview = text
+			.replace(/<agent_status>[\s\S]*?<\/agent_status>/g, "")
+			.replace(/\s+/g, " ")
+			.trim()
+			.slice(0, 72);
 		userTurnIndices.push({
 			idx: i,
 			entryId: entry.id,
@@ -280,7 +283,8 @@ export function buildActiveBranchTurnHistory(branchEntries: readonly SessionEntr
 				if (Array.isArray(ops)) {
 					for (const op of ops) {
 						if (typeof op?.path === "string") modifiedAtEntry.push({ idx: i, path: op.path.replace(/\\/g, "/") });
-						if (typeof op?.newPath === "string") modifiedAtEntry.push({ idx: i, path: op.newPath.replace(/\\/g, "/") });
+						if (typeof op?.newPath === "string")
+							modifiedAtEntry.push({ idx: i, path: op.newPath.replace(/\\/g, "/") });
 					}
 				}
 			}
@@ -327,7 +331,10 @@ export function attachSessionCommand(
 ): void {
 	const openTurnHistoryUi = async (ctx: {
 		hasUI: boolean;
-		ui: { select(title: string, opts: string[]): Promise<string | undefined>; notify(m: string, t?: "info" | "warning" | "error"): void };
+		ui: {
+			select(title: string, opts: string[]): Promise<string | undefined>;
+			notify(m: string, t?: "info" | "warning" | "error"): void;
+		};
 		sessionManager: { getBranch(): SessionEntry[] };
 	}) => {
 		const turns = buildActiveBranchTurnHistory(ctx.sessionManager.getBranch());
@@ -357,10 +364,10 @@ export function attachSessionCommand(
 				return `#${t.turnNumber} (${t.timestamp.slice(11, 16)}) ${t.userPromptPreview}${filesHint}`;
 			});
 
-		const picked = await ctx.ui.select(
-			"[1B 当前分支历史轮次 — 仅查看/辅助分支定位，文件回退请按需配合 /undo-edit]",
-			[...items, "关闭"],
-		);
+		const picked = await ctx.ui.select("[1B 当前分支历史轮次 — 仅查看/辅助分支定位，文件回退请按需配合 /undo-edit]", [
+			...items,
+			"关闭",
+		]);
 		if (!picked || picked === "关闭") return;
 		const reversedTurns = turns.slice().reverse();
 		const selectedTurn = reversedTurns[items.indexOf(picked)];

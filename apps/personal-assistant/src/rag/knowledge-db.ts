@@ -11,10 +11,10 @@ import { basename, extname, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import {
-	checkIndexSignatureCompatibility,
 	CURRENT_CHUNK_PARAMS_VERSION,
 	CURRENT_SCHEMA_VERSIONS,
 	CURRENT_TOKENIZER_VERSION,
+	checkIndexSignatureCompatibility,
 	DEFAULT_EMBEDDING_DIM,
 	type IndexEmbeddingSignature,
 } from "../runtime/schema-version.ts";
@@ -206,10 +206,14 @@ export function listWorkspaceExperienceEntries(workspace: WorkspacePaths): Exper
 					const { frontmatter, body } = parseFrontmatter<Record<string, unknown>>(raw);
 					const relPath = relative(workspace.root, full).replace(/\\/g, "/");
 					const stem = basename(entry.name, extname(entry.name));
-					const title = typeof frontmatter.title === "string" && frontmatter.title.trim() ? frontmatter.title.trim() : stem;
+					const title =
+						typeof frontmatter.title === "string" && frontmatter.title.trim() ? frontmatter.title.trim() : stem;
 					const whenToUse = typeof frontmatter.when_to_use === "string" ? frontmatter.when_to_use.trim() : "";
 					const tags = Array.isArray(frontmatter.tags)
-						? frontmatter.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean)
+						? frontmatter.tags
+								.filter((t): t is string => typeof t === "string")
+								.map((t) => t.trim())
+								.filter(Boolean)
 						: [];
 					const status = frontmatter.status === "deprecated" ? "deprecated" : "active";
 					out.push({
@@ -286,6 +290,10 @@ export class KnowledgeDatabase {
 
 	isSqliteVecLoaded(): boolean {
 		return this.vecAvailable;
+	}
+
+	getDbPath(): string {
+		return this.dbPath;
 	}
 
 	isSignatureStale(): boolean {
@@ -387,7 +395,10 @@ export class KnowledgeDatabase {
 			`);
 		}
 
-		const metaRows = this.db.prepare("SELECT key, value FROM index_meta").all() as Array<{ key: string; value: string }>;
+		const metaRows = this.db.prepare("SELECT key, value FROM index_meta").all() as Array<{
+			key: string;
+			value: string;
+		}>;
 		if (metaRows.length === 0) {
 			this.writeCurrentSignatureMeta();
 			return;
@@ -446,7 +457,9 @@ export class KnowledgeDatabase {
 		} else {
 			this.db.exec("DELETE FROM chunks_vec_blob;");
 		}
-		this.db.exec(`UPDATE file_manifest SET vector_status = 'pending' WHERE status IN ('indexed', 'partial_needs_ocr');`);
+		this.db.exec(
+			`UPDATE file_manifest SET vector_status = 'pending' WHERE status IN ('indexed', 'partial_needs_ocr');`,
+		);
 	}
 
 	// -------------------------------------------------------------------------
@@ -459,13 +472,17 @@ export class KnowledgeDatabase {
 	}
 
 	listManifestRows(): FileManifestRow[] {
-		const rows = this.db.prepare("SELECT * FROM file_manifest ORDER BY path ASC").all() as Array<Record<string, unknown>>;
+		const rows = this.db.prepare("SELECT * FROM file_manifest ORDER BY path ASC").all() as Array<
+			Record<string, unknown>
+		>;
 		return rows.map(mapManifestRow);
 	}
 
 	getManifestRow(relPath: string): FileManifestRow | undefined {
 		const norm = relPath.replace(/\\/g, "/");
-		const row = this.db.prepare("SELECT * FROM file_manifest WHERE path = ?").get(norm) as Record<string, unknown> | undefined;
+		const row = this.db.prepare("SELECT * FROM file_manifest WHERE path = ?").get(norm) as
+			| Record<string, unknown>
+			| undefined;
 		return row ? mapManifestRow(row) : undefined;
 	}
 
@@ -483,9 +500,10 @@ export class KnowledgeDatabase {
 
 	/** Return concatenated raw chunk text per relative path for deterministic quote verification. */
 	getIndexedCorpusByPath(): Record<string, string> {
-		const rows = this.db
-			.prepare("SELECT path, content_raw FROM chunks ORDER BY path ASC, seq ASC")
-			.all() as Array<{ path: string; content_raw: string }>;
+		const rows = this.db.prepare("SELECT path, content_raw FROM chunks ORDER BY path ASC, seq ASC").all() as Array<{
+			path: string;
+			content_raw: string;
+		}>;
 		const out: Record<string, string[]> = {};
 		for (const r of rows) {
 			const bucket = out[r.path] ?? [];
@@ -538,7 +556,9 @@ export class KnowledgeDatabase {
 		if (options.targetPath) {
 			const classified = classifyWhitelistedKnowledgePath(workspace, options.targetPath);
 			if (!classified) {
-				throw new Error(`路径不在知识库检索白名单（knowledge/notes/、knowledge/experience/、evidence/raw_docs/）内：${options.targetPath}`);
+				throw new Error(
+					`路径不在知识库检索白名单（knowledge/notes/、knowledge/experience/、evidence/raw_docs/）内：${options.targetPath}`,
+				);
 			}
 			if (!existsSync(classified.absPath)) {
 				this.removeFileFromIndexImmediate(workspace, classified.relPath);
@@ -608,7 +628,10 @@ export class KnowledgeDatabase {
 				if (mode === "session_start" || mode === "setup") {
 					// On startup / setup resume: skip unchanged files (including previously skipped/failed/unsupported) to prevent idle spin!
 					skippedFiles += 1;
-					if (prev.vectorStatus === "pending" && (prev.status === "indexed" || prev.status === "partial_needs_ocr")) {
+					if (
+						prev.vectorStatus === "pending" &&
+						(prev.status === "indexed" || prev.status === "partial_needs_ocr")
+					) {
 						pathsNeedingEmbedding.add(file.relPath);
 					}
 					continue;
@@ -650,12 +673,7 @@ export class KnowledgeDatabase {
 			const fileSha256 = createHash("sha256").update(rawBuf).digest("hex");
 
 			// Secondary hash check: if content sha256 is identical and already cleanly indexed (without explicit OCR override), just bump mtime/size!
-			if (
-				prev &&
-				prev.sha256 === fileSha256 &&
-				prev.status === "indexed" &&
-				!options.explicitAllowedOcrPages
-			) {
+			if (prev && prev.sha256 === fileSha256 && prev.status === "indexed" && !options.explicitAllowedOcrPages) {
 				this.db
 					.prepare("UPDATE file_manifest SET mtime_ms = ?, size = ? WHERE path = ?")
 					.run(file.mtimeMs, file.size, file.relPath);
@@ -891,9 +909,7 @@ export class KnowledgeDatabase {
 					struct_prefix, content_raw, content_segmented
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			);
-			const insertFtsStmt = this.db.prepare(
-				`INSERT INTO chunks_fts(chunk_id, content_segmented) VALUES (?, ?)`,
-			);
+			const insertFtsStmt = this.db.prepare(`INSERT INTO chunks_fts(chunk_id, content_segmented) VALUES (?, ?)`);
 
 			for (const chunk of params.chunks) {
 				// Defensive clear of `chunk_id` in vector table as well in case deterministic IDs match previous seq
@@ -931,9 +947,9 @@ export class KnowledgeDatabase {
 	}
 
 	private deleteChunksAndVectorsForPathUnlocked(relPath: string): void {
-		const oldChunkRows = this.db
-			.prepare("SELECT chunk_id FROM chunks WHERE path = ?")
-			.all(relPath) as Array<{ chunk_id: string }>;
+		const oldChunkRows = this.db.prepare("SELECT chunk_id FROM chunks WHERE path = ?").all(relPath) as Array<{
+			chunk_id: string;
+		}>;
 		for (const row of oldChunkRows) {
 			this.db.prepare("DELETE FROM chunks_fts WHERE chunk_id = ?").run(row.chunk_id);
 			this.deleteChunkVectorByIdUnlocked(row.chunk_id);
@@ -961,8 +977,15 @@ export class KnowledgeDatabase {
 			if (!manifest || manifest.vectorStatus === "ready") continue;
 
 			const chunkRows = this.db
-				.prepare("SELECT chunk_id, struct_prefix, content_raw, sha256 FROM chunks JOIN file_manifest USING(path) WHERE path = ? ORDER BY seq ASC")
-				.all(relPath) as Array<{ chunk_id: string; struct_prefix: string; content_raw: string; sha256: string | null }>;
+				.prepare(
+					"SELECT chunk_id, struct_prefix, content_raw, sha256 FROM chunks JOIN file_manifest USING(path) WHERE path = ? ORDER BY seq ASC",
+				)
+				.all(relPath) as Array<{
+				chunk_id: string;
+				struct_prefix: string;
+				content_raw: string;
+				sha256: string | null;
+			}>;
 
 			if (chunkRows.length === 0) {
 				this.db.prepare("UPDATE file_manifest SET vector_status = 'ready' WHERE path = ?").run(relPath);
@@ -1071,11 +1094,7 @@ export class KnowledgeDatabase {
 	 * Dense `bge-m3` lane via `sqlite-vec` (or Float32 BLOB fallback):
 	 * Automatically oversamples `30 -> 120` when metadata filter (`type`/`dir`/`tags`) or deprecated-experience filter applies!
 	 */
-	searchDenseVector(
-		queryVector: Float32Array,
-		limit = 30,
-		filter?: KnowledgeMetadataFilter,
-	): ScoredKnowledgeChunk[] {
+	searchDenseVector(queryVector: Float32Array, limit = 30, filter?: KnowledgeMetadataFilter): ScoredKnowledgeChunk[] {
 		if (this.signatureStaleReason) {
 			return [];
 		}
@@ -1101,9 +1120,10 @@ export class KnowledgeDatabase {
 				cosine: unitL2DistanceToCosine(Number(r.distance)),
 			}));
 		} else {
-			const rows = this.db
-				.prepare("SELECT chunk_id, embedding FROM chunks_vec_blob")
-				.all() as Array<{ chunk_id: string; embedding: Uint8Array }>;
+			const rows = this.db.prepare("SELECT chunk_id, embedding FROM chunks_vec_blob").all() as Array<{
+				chunk_id: string;
+				embedding: Uint8Array;
+			}>;
 			rawHits = rows
 				.map((r) => ({
 					chunkId: r.chunk_id,
@@ -1175,7 +1195,10 @@ export function refreshNotesIndexMarkdown(workspace: WorkspacePaths): void {
 							if (h1?.[1]) title = h1[1].trim();
 						}
 						if (Array.isArray(frontmatter.tags)) {
-							tags = frontmatter.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean);
+							tags = frontmatter.tags
+								.filter((t): t is string => typeof t === "string")
+								.map((t) => t.trim())
+								.filter(Boolean);
 						}
 						if (typeof frontmatter.updated === "string" && frontmatter.updated.trim()) {
 							updated = frontmatter.updated.trim().slice(0, 10);
@@ -1245,7 +1268,11 @@ function hasActiveMetadataFilter(filter?: KnowledgeMetadataFilter): boolean {
 }
 
 function normalizeDirPrefixFilter(rawDir: string): string {
-	let d = rawDir.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+	let d = rawDir
+		.trim()
+		.replace(/\\/g, "/")
+		.replace(/^\/+|\/+$/g, "")
+		.toLowerCase();
 	if (!d) return "";
 	if (d === "notes" || d.startsWith("notes/")) {
 		d = `knowledge/${d}`;
@@ -1258,7 +1285,11 @@ function normalizeDirPrefixFilter(rawDir: string): string {
 }
 
 function matchesKnowledgeFilter(chunk: StoredKnowledgeChunk, filter?: KnowledgeMetadataFilter): boolean {
-	if (!filter?.includeDeprecatedExperience && chunk.docType === "experience" && chunk.experienceStatus === "deprecated") {
+	if (
+		!filter?.includeDeprecatedExperience &&
+		chunk.docType === "experience" &&
+		chunk.experienceStatus === "deprecated"
+	) {
 		return false;
 	}
 	if (!filter) return true;
@@ -1267,7 +1298,7 @@ function matchesKnowledgeFilter(chunk: StoredKnowledgeChunk, filter?: KnowledgeM
 		return false;
 	}
 
-	if (filter.dir && filter.dir.trim()) {
+	if (filter.dir?.trim()) {
 		const normDir = normalizeDirPrefixFilter(filter.dir);
 		const chunkPathLow = chunk.path.toLowerCase();
 		if (normDir && chunkPathLow !== normDir && !chunkPathLow.startsWith(`${normDir}/`)) {
@@ -1331,11 +1362,7 @@ function mapStoredChunkRow(row: Record<string, unknown>): StoredKnowledgeChunk {
 		docDate: row.doc_date ? String(row.doc_date) : "",
 		sourceDocs: parseStrArr(row.source_doc_json),
 		experienceStatus:
-			row.experience_status === "deprecated"
-				? "deprecated"
-				: row.experience_status === "active"
-					? "active"
-					: null,
+			row.experience_status === "deprecated" ? "deprecated" : row.experience_status === "active" ? "active" : null,
 		structPrefix: String(row.struct_prefix),
 		contentRaw: String(row.content_raw),
 		contentSegmented: String(row.content_segmented),

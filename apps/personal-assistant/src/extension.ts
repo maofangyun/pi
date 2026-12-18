@@ -6,16 +6,16 @@
 // - `session_shutdown` M1/M2 delta enqueue for ALL reasons, and `reason === "quit"`-only Ollama VRAM unload + `writer.lock` release
 // - Safe diagnostic mode (`CONFIG_INVALID`): blocks normal conversation turns while allowing `/doctor` and `/setup`.
 
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type ExtensionAPI,
 	type ExtensionFactory,
 	type InlineExtension,
-	parseSessionEntries,
 	type ProviderModelConfig,
+	parseSessionEntries,
 } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "node:fs";
 import { attachSessionAsyncModule, type SessionAsyncController } from "./async/session-async.ts";
 import { attachTaskRecoveryModule, type TaskCheckpointStore } from "./async/task-recovery.ts";
 import { attachCostCommand, type CostBudgetLedger } from "./commands/cost.ts";
@@ -29,12 +29,7 @@ import { attachPromoteSkillCommand } from "./commands/promote-skill.ts";
 import { attachSessionCommand } from "./commands/session.ts";
 import { attachSetupCommand } from "./commands/setup.ts";
 import { attachUndoEditModule, type ExternalEditUndoStore } from "./commands/undo-edit.ts";
-import {
-	type AssistantConfig,
-	LayeredConfigManager,
-	loadAssistantConfigSafe,
-	type MainModelConfig,
-} from "./config.ts";
+import { type AssistantConfig, LayeredConfigManager, loadAssistantConfigSafe, type MainModelConfig } from "./config.ts";
 import {
 	type AttachCompactionOptions,
 	attachCompactionModule,
@@ -43,20 +38,11 @@ import {
 	type PinStore,
 } from "./context/compaction.ts";
 import { attachFileStateTrackerModule, type FileStateTracker } from "./context/file-state-tracker.ts";
-import {
-	type AttachedInputPipelineController,
-	attachInputPipelineModule,
-} from "./context/input-pipeline.ts";
-import {
-	type AttachedProjectContextController,
-	attachProjectContextModule,
-} from "./context/project-context.ts";
+import { type AttachedInputPipelineController, attachInputPipelineModule } from "./context/input-pipeline.ts";
+import { type AttachedProjectContextController, attachProjectContextModule } from "./context/project-context.ts";
 import { SourceIndexStore } from "./context/source-index.ts";
 import { attachStatusBarModule, type ToolStatsTracker } from "./context/status-bar.ts";
-import {
-	type AttachedSystemPromptController,
-	attachSystemPromptModule,
-} from "./context/system-prompt.ts";
+import { type AttachedSystemPromptController, attachSystemPromptModule } from "./context/system-prompt.ts";
 import { attachTodoModule, type TodoStore, type VerifyCmdExecutor } from "./context/todo.ts";
 import type { AssistantError } from "./errors.ts";
 import type { EvolveStateStore } from "./evolve/signal-detector.ts";
@@ -82,7 +68,7 @@ import type { CloudOcrPageInvoker, OcrCacheStore } from "./rag/ocr-cache.ts";
 import type { CloudRerankInvoker } from "./rag/retriever.ts";
 import { type AttachedRagModule, attachRagModule } from "./rag/tools.ts";
 import { attachModelRouterModule, type ModelRouter } from "./runtime/model-router.ts";
-import { SharedOllamaClient, type OllamaHttpTransport } from "./runtime/ollama-client.ts";
+import { type OllamaHttpTransport, SharedOllamaClient } from "./runtime/ollama-client.ts";
 import { computeProjectIdentity, type ProjectIdentity } from "./runtime/path-utils.ts";
 import { type AttachedResilience, attachResilienceModule, type ResilienceOptions } from "./runtime/resilience.ts";
 import { StateDatabase } from "./runtime/state-db.ts";
@@ -389,10 +375,7 @@ export function attachAssistantExtension(
 		new WorkspaceWriterLock({ lockFilePath: runtime.workspace.writerLockFile });
 	runtime.writerLock = writerLock;
 
-	const stateDb =
-		options?.stateDb ??
-		runtime.stateDb ??
-		new StateDatabase(runtime.workspace.stateDbPath);
+	const stateDb = options?.stateDb ?? runtime.stateDb ?? new StateDatabase(runtime.workspace.stateDbPath);
 	runtime.stateDb = stateDb;
 
 	const ollamaClient =
@@ -562,7 +545,8 @@ export function attachAssistantExtension(
 	const inputPipeline = attachInputPipelineModule(pi, runtime, {
 		getCustomTemplateNames: () => new Set(projectContext.templates.map((t) => t.name)),
 		isPrimaryModelImageCapable: () => runtime.config.models.primary.modelId === "deepseek-flash",
-		isVisionToolConfigured: () => Boolean(runtime.config.models.vision?.modelId || runtime.config.models.vision?.model),
+		isVisionToolConfigured: () =>
+			Boolean(runtime.config.models.vision?.modelId || runtime.config.models.vision?.model),
 		onSpilledPasteRead: (artifactPath) => {
 			const active = taskRunManager.getActiveRun();
 			if (active) {
@@ -647,7 +631,9 @@ export function attachAssistantExtension(
 		onArchiveFlushDistill: (sessionId, sessionFilePath) => {
 			try {
 				const raw = readFileSync(sessionFilePath, "utf8");
-				const entries = parseSessionEntries(raw).filter((e): e is Exclude<typeof e, { type: "session" }> => e.type !== "session");
+				const entries = parseSessionEntries(raw).filter(
+					(e): e is Exclude<typeof e, { type: "session" }> => e.type !== "session",
+				);
 				distillCoordinator.enqueueSessionBranchSlices(sessionId, entries);
 			} catch {
 				// Ignore unreadable session file on archive
@@ -713,7 +699,9 @@ export function attachAssistantExtension(
 			classifyWhitelistedKnowledgePath(runtime.workspace, rawPath) ??
 			classifyWhitelistedKnowledgePath(runtime.workspace, absCandidate);
 		if (classified) {
-			void rag.knowledgeDb.syncSingleWrittenFileImmediate(runtime.workspace, classified.relPath).catch(() => undefined);
+			void rag.knowledgeDb
+				.syncSingleWrittenFileImmediate(runtime.workspace, classified.relPath)
+				.catch(() => undefined);
 		}
 	});
 
@@ -870,7 +858,7 @@ export function attachAssistantExtension(
 	attachVisualTool(pi, runtime, options?.visual);
 	const hitlStore = attachHitlTools(pi, runtime, {
 		getActiveRunId: () => taskRunManager.getActiveRun()?.runId,
-		onWaitStateChange: (state, reason) => {
+		onWaitStateChange: (state, _reason) => {
 			const active = taskRunManager.getActiveRun();
 			if (!active || isTerminalTaskRunStatus(active.status)) return;
 			try {

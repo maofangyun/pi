@@ -240,7 +240,6 @@ export class WorkspaceWriterLock {
 				tookOverFromPid = existing.pid;
 				try {
 					rmSync(this.lockFilePath, { force: true });
-					continue;
 				} catch {
 					// Another instance raced to remove stale lock; loop will inspect winner
 				}

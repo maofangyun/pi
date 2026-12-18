@@ -6,11 +6,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	DEFAULT_MEDIA_LIMITS_CONFIG,
-	type MediaLimitsConfig,
-	type OptionalApiProviderConfig,
-} from "../config.ts";
+import { DEFAULT_MEDIA_LIMITS_CONFIG, type MediaLimitsConfig, type OptionalApiProviderConfig } from "../config.ts";
 import type { AssistantRuntime } from "../extension.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 

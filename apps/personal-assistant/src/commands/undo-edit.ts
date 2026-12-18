@@ -5,12 +5,12 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type ExtensionAPI, generateDiffString } from "@earendil-works/pi-coding-agent";
+import { LARGE_FILE_BACKUP_AND_HASH_LIMIT_BYTES } from "../context/file-state-tracker.ts";
 import { AssistantError } from "../errors.ts";
 import { isSubpathOrEqual, normalizeWindowsPath } from "../runtime/path-utils.ts";
 import { generateUlid } from "../runtime/ulid.ts";
 import { withProperFileLockSync } from "../runtime/writer-lock.ts";
 import type { WorkspacePaths } from "../workspace.ts";
-import { LARGE_FILE_BACKUP_AND_HASH_LIMIT_BYTES } from "../context/file-state-tracker.ts";
 
 export interface UndoBackupEntry {
 	backupId: string;
@@ -46,7 +46,14 @@ export interface UndoIndexFilePayload {
 
 export type UndoOperationOutcome =
 	| { kind: "restored"; targetPath: string; backupId: string; deletedNewFile: boolean }
-	| { kind: "conflict"; targetPath: string; backupId: string; expectedSha256: string; actualSha256: string | null; diffPreview?: string }
+	| {
+			kind: "conflict";
+			targetPath: string;
+			backupId: string;
+			expectedSha256: string;
+			actualSha256: string | null;
+			diffPreview?: string;
+	  }
 	| { kind: "empty"; message: string };
 
 export const UNDO_LIST_HEADER_NOTICE =
@@ -169,7 +176,9 @@ export class ExternalEditUndoStore {
 	}
 
 	/** List recent active undo records in reverse chronological order, marking off-branch entries. */
-	listUndoCandidates(activeBranchEntryIds?: ReadonlySet<string>): Array<UndoBackupEntry & { onCurrentBranch: boolean; isLatestForFile: boolean }> {
+	listUndoCandidates(
+		activeBranchEntryIds?: ReadonlySet<string>,
+	): Array<UndoBackupEntry & { onCurrentBranch: boolean; isLatestForFile: boolean }> {
 		const payload = this.readIndexUnlocked();
 		const seenLatestFile = new Set<string>();
 		const out: Array<UndoBackupEntry & { onCurrentBranch: boolean; isLatestForFile: boolean }> = [];
@@ -179,8 +188,7 @@ export class ExternalEditUndoStore {
 			if (!rec || rec.status !== "active") continue;
 			const isLatestForFile = !seenLatestFile.has(rec.targetPath);
 			seenLatestFile.add(rec.targetPath);
-			const onCurrentBranch =
-				!activeBranchEntryIds || !rec.entryId ? true : activeBranchEntryIds.has(rec.entryId);
+			const onCurrentBranch = !activeBranchEntryIds || !rec.entryId ? true : activeBranchEntryIds.has(rec.entryId);
 			out.push({ ...rec, onCurrentBranch, isLatestForFile });
 		}
 		return out;
@@ -294,7 +302,9 @@ export class ExternalEditUndoStore {
 
 		return withProperFileLockSync(this.indexFilePath, () => {
 			const payload = this.readIndexUnlocked();
-			const slots = Object.values(payload.redoSlots).filter((x): x is RedoSlotEntry => x !== null && x !== undefined);
+			const slots = Object.values(payload.redoSlots).filter(
+				(x): x is RedoSlotEntry => x !== null && x !== undefined,
+			);
 			const chosen = filterNorm
 				? (payload.redoSlots[filterNorm] ?? undefined)
 				: slots.sort((a, b) => b.undoneAt.localeCompare(a.undoneAt))[0];
@@ -302,7 +312,9 @@ export class ExternalEditUndoStore {
 			if (!chosen) {
 				return {
 					kind: "empty",
-					message: filterNorm ? `文件 ${filterNorm} 当前没有可恢复的 Redo 槽记录。` : "当前没有可执行的 /redo-edit 记录。",
+					message: filterNorm
+						? `文件 ${filterNorm} 当前没有可恢复的 Redo 槽记录。`
+						: "当前没有可执行的 /redo-edit 记录。",
 				};
 			}
 
@@ -416,10 +428,7 @@ function sha256Buffer(buf: Buffer): string {
  * Attach automatic pre-write snapshot hooks (with `> 20MB` Layer 3 confirmation)
  * and register `/undo-edit` + `/redo-edit` commands onto pi's ExtensionAPI.
  */
-export function attachUndoEditModule(
-	pi: ExtensionAPI,
-	runtime: { workspace: WorkspacePaths },
-): ExternalEditUndoStore {
+export function attachUndoEditModule(pi: ExtensionAPI, runtime: { workspace: WorkspacePaths }): ExternalEditUndoStore {
 	const store = new ExternalEditUndoStore(runtime.workspace);
 	const pendingFinalizers = new Map<string, () => UndoBackupEntry | undefined>();
 
@@ -491,13 +500,19 @@ export function attachUndoEditModule(
 				const redos = store.listRedoSlots();
 				const lines: string[] = [
 					UNDO_LIST_HEADER_NOTICE,
-					items.length === 0 ? "当前无可撤销的 write/edit 记录。" : `可撤销记录（共 ${items.length} 条，同文件仅允许撤最新一步）：`,
+					items.length === 0
+						? "当前无可撤销的 write/edit 记录。"
+						: `可撤销记录（共 ${items.length} 条，同文件仅允许撤最新一步）：`,
 					...items.map(
 						(it) =>
 							`  - ${it.isLatestForFile ? "[可撤]" : "[历史]"} ${it.targetPath} (${it.op} @ ${it.createdAt})${it.onCurrentBranch ? "" : " [非当前分支]"}`,
 					),
 					...(redos.length > 0
-						? ["", `可重做 Redo 槽（/redo-edit）：`, ...redos.map((r) => `  * [Redo] ${r.targetPath} (undone @ ${r.undoneAt})`)]
+						? [
+								"",
+								`可重做 Redo 槽（/redo-edit）：`,
+								...redos.map((r) => `  * [Redo] ${r.targetPath} (undone @ ${r.undoneAt})`),
+							]
 						: []),
 				];
 				notifyOrLog(ctx, lines.join("\n"), "info");
@@ -512,7 +527,8 @@ export function attachUndoEditModule(
 					return;
 				}
 				const options = candidates.map(
-					(c) => `${c.targetPath} (${c.op}${c.beforeSha256 === null ? ":新建" : ""} @ ${c.createdAt.slice(11, 19)})${c.onCurrentBranch ? "" : " [非当前分支]"}`,
+					(c) =>
+						`${c.targetPath} (${c.op}${c.beforeSha256 === null ? ":新建" : ""} @ ${c.createdAt.slice(11, 19)})${c.onCurrentBranch ? "" : " [非当前分支]"}`,
 				);
 				const picked = await ctx.ui.select(UNDO_LIST_HEADER_NOTICE, [...options, "取消"]);
 				if (!picked || picked === "取消") return;

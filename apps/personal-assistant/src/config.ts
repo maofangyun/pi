@@ -763,10 +763,11 @@ function parseAndValidateConfigJson(content: string, filePath: string): RawConfi
 			: posMatch
 				? computeLineFromOffset(clean, Number.parseInt(posMatch[1] ?? "0", 10))
 				: 1;
-		throw new AssistantConfigError(
-			`配置文件 JSON 语法错误（${filePath}，第 ${line} 行）：${msg}`,
-			{ filePath, line, cause: error },
-		);
+		throw new AssistantConfigError(`配置文件 JSON 语法错误（${filePath}，第 ${line} 行）：${msg}`, {
+			filePath,
+			line,
+			cause: error,
+		});
 	}
 
 	// First scan raw object for forbidden plaintext key fields or raw secret strings before schema check
@@ -778,10 +779,10 @@ function parseAndValidateConfigJson(content: string, filePath: string): RawConfi
 		const first = errors[0];
 		const fieldPath = first ? formatTypeboxErrorPath(first) : "root";
 		const details = errors.map((e) => `${formatTypeboxErrorPath(e)}: ${e.message}`).join("; ");
-		throw new AssistantConfigError(
-			`配置文件 Schema 校验失败（${filePath}，字段 ${fieldPath}）：${details}`,
-			{ filePath, fieldPath },
-		);
+		throw new AssistantConfigError(`配置文件 Schema 校验失败（${filePath}，字段 ${fieldPath}）：${details}`, {
+			filePath,
+			fieldPath,
+		});
 	}
 
 	return parsed;
@@ -889,9 +890,9 @@ function buildEffectiveConfig(
 	layers: readonly RawConfigFile[],
 	options: { workspacePath: string; env: NodeJS.ProcessEnv },
 ): AssistantConfig {
-	let mergedPrimary: Partial<PrimaryModelConfig> = {};
+	const mergedPrimary: Partial<PrimaryModelConfig> = {};
 	let mergedAsyncCloud: Partial<AsyncCloudModelConfig> = {};
-	let mergedOllama: Partial<OllamaModelConfig> = {};
+	const mergedOllama: Partial<OllamaModelConfig> = {};
 	let mergedRerank: Partial<RerankModelConfig> = {};
 	let mergedVision: OptionalCloudEndpointConfig | undefined;
 	let mergedJudge: OptionalCloudEndpointConfig | undefined;
@@ -1045,8 +1046,16 @@ function buildEffectiveConfig(
 	};
 
 	const flags: FeatureFlags = {
-		statusBar: resolveEnvFlag(options.env, "PI_FLAG_STATUS_BAR", mergedFlags.statusBar ?? DEFAULT_FEATURE_FLAGS.statusBar),
-		c1Offload: resolveEnvFlag(options.env, "PI_FLAG_C1_OFFLOAD", mergedFlags.c1Offload ?? DEFAULT_FEATURE_FLAGS.c1Offload),
+		statusBar: resolveEnvFlag(
+			options.env,
+			"PI_FLAG_STATUS_BAR",
+			mergedFlags.statusBar ?? DEFAULT_FEATURE_FLAGS.statusBar,
+		),
+		c1Offload: resolveEnvFlag(
+			options.env,
+			"PI_FLAG_C1_OFFLOAD",
+			mergedFlags.c1Offload ?? DEFAULT_FEATURE_FLAGS.c1Offload,
+		),
 		c2Compaction: resolveEnvFlag(
 			options.env,
 			"PI_FLAG_C2_COMPACTION",
@@ -1133,7 +1142,9 @@ function buildEffectiveConfig(
 	};
 
 	const media: MediaLimitsConfig = {
-		allowedImageExtensions: mergedMedia.allowedImageExtensions ?? [...DEFAULT_MEDIA_LIMITS_CONFIG.allowedImageExtensions],
+		allowedImageExtensions: mergedMedia.allowedImageExtensions ?? [
+			...DEFAULT_MEDIA_LIMITS_CONFIG.allowedImageExtensions,
+		],
 		allowPdf: mergedMedia.allowPdf ?? DEFAULT_MEDIA_LIMITS_CONFIG.allowPdf,
 		maxFileSizeBytes: mergedMedia.maxFileSizeBytes ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxFileSizeBytes,
 		maxPdfPagesPerCall: mergedMedia.maxPdfPagesPerCall ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxPdfPagesPerCall,
@@ -1337,7 +1348,9 @@ export class LayeredConfigManager {
 		return {
 			updatedHotReload: touchesHotReload,
 			requiresNextSession,
-			notice: requiresNextSession ? "静态前缀/工具 Schema 变更将在下个会话生效（当前会话保持前缀冻结以保护 Prompt Cache）。" : undefined,
+			notice: requiresNextSession
+				? "静态前缀/工具 Schema 变更将在下个会话生效（当前会话保持前缀冻结以保护 Prompt Cache）。"
+				: undefined,
 		};
 	}
 

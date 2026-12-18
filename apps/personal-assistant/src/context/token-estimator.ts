@@ -223,9 +223,7 @@ function extractTotalTokens(usage: Usage): number {
 	return usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
-function estimateContentBlocks(
-	blocks: ReadonlyArray<{ type: string; text?: string }>,
-): number {
+function estimateContentBlocks(blocks: ReadonlyArray<{ type: string; text?: string }>): number {
 	let tokens = 0;
 	for (const block of blocks) {
 		if (block.type === "text" && typeof block.text === "string") {

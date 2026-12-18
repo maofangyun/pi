@@ -5,14 +5,14 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AssistantError } from "../errors.ts";
-import type { StateDatabase } from "../runtime/state-db.ts";
-import type { WorkspaceWriterLock } from "../runtime/writer-lock.ts";
-import { commitKnowledgePaths } from "../workspace.ts";
 import type { EventStore } from "../memory/event-store.ts";
 import type { MemoryDistillCoordinator } from "../memory/m2-distill.ts";
 import type { MemoryIndexDatabase } from "../memory/memory-index-db.ts";
 import type { ProfileMerger } from "../memory/profile-merger.ts";
 import { isProfileSlotKey, PROFILE_SLOT_KEYS, type ProfileStore } from "../memory/profile-store.ts";
+import type { StateDatabase } from "../runtime/state-db.ts";
+import type { WorkspaceWriterLock } from "../runtime/writer-lock.ts";
+import { commitKnowledgePaths } from "../workspace.ts";
 
 /** Thin wrapper over `state.sqlite` `runtime_flags` keeping `MemoryControlStore` ergonomic across instances. */
 export class MemoryControlStore {
@@ -96,7 +96,10 @@ export function attachMemoryCommand(pi: ExtensionAPI, options: AttachMemoryComma
 						}
 						const lines = [
 							`M1 抑制防复生列表（共 ${sups.length} 条，可用 /memory unsuppress <sup_id> 解除）：`,
-							...sups.map((s) => `  - [${s.id}] (${s.slot_key}, ${s.reason} @ ${s.suppressed_at.slice(0, 16)}): ${s.content}`),
+							...sups.map(
+								(s) =>
+									`  - [${s.id}] (${s.slot_key}, ${s.reason} @ ${s.suppressed_at.slice(0, 16)}): ${s.content}`,
+							),
 						];
 						notifyOrLog(ctx, lines.join("\n"), "info");
 						return;
@@ -176,7 +179,11 @@ export function attachMemoryCommand(pi: ExtensionAPI, options: AttachMemoryComma
 					const itemId = tokens[1];
 					const existing = itemId ? options.profileStore.getItemById(itemId) : undefined;
 					if (!itemId || !existing) {
-						notifyOrLog(ctx, `未找到画像条目 "${itemId ?? ""}"。用法：/memory edit <item_id> <新内容> [--scope <范围>]`, "warning");
+						notifyOrLog(
+							ctx,
+							`未找到画像条目 "${itemId ?? ""}"。用法：/memory edit <item_id> <新内容> [--scope <范围>]`,
+							"warning",
+						);
 						return;
 					}
 					const rest = trimmed.replace(/^edit\s+\S+\s*/i, "");
@@ -193,7 +200,11 @@ export function attachMemoryCommand(pi: ExtensionAPI, options: AttachMemoryComma
 						locked: existing.locked,
 					});
 					const warnSuffix = res.warnings.length > 0 ? `\n提示：${res.warnings.join("；")}` : "";
-					notifyOrLog(ctx, `已更新画像条目 [${res.item.item_id}]（已自动提权为 user_manual）。${warnSuffix}`, "info");
+					notifyOrLog(
+						ctx,
+						`已更新画像条目 [${res.item.item_id}]（已自动提权为 user_manual）。${warnSuffix}`,
+						"info",
+					);
 					return;
 				}
 
@@ -260,7 +271,11 @@ export function attachMemoryCommand(pi: ExtensionAPI, options: AttachMemoryComma
 				if (sub === "unsuppress") {
 					const supId = tokens[1]?.trim();
 					if (!supId) {
-						notifyOrLog(ctx, "用法：/memory unsuppress <sup_id>（可通过 /memory list --suppressed 查看 ULID）", "warning");
+						notifyOrLog(
+							ctx,
+							"用法：/memory unsuppress <sup_id>（可通过 /memory list --suppressed 查看 ULID）",
+							"warning",
+						);
 						return;
 					}
 					options.writerLock.assertWriterOrThrow();
@@ -293,7 +308,8 @@ export function attachMemoryCommand(pi: ExtensionAPI, options: AttachMemoryComma
 						const lines = [
 							`M2 情景记忆检索结果（共 ${searchRes.hits.length} 条${searchRes.degraded ? ", degraded=fts_only" : ""}）：`,
 							...searchRes.hits.map(
-								(h) => `  - [${h.id}] ${h.date} (${h.projectLabel ?? "通用"}, score=${h.finalScore}) ${h.topic}: ${h.summary}`,
+								(h) =>
+									`  - [${h.id}] ${h.date} (${h.projectLabel ?? "通用"}, score=${h.finalScore}) ${h.topic}: ${h.summary}`,
 							),
 						];
 						notifyOrLog(ctx, lines.join("\n"), "info");

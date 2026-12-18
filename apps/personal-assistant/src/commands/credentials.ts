@@ -81,11 +81,7 @@ export function attachCredentialsCommand(
 
 			if (sub === "prune-leaked") {
 				const count = credStore.pruneSecretLikeRefs();
-				notifyOrLog(
-					ctx,
-					count > 0 ? `已清理 ${count} 条疑似明文键名的异常条目。` : "未发现异常条目。",
-					"info",
-				);
+				notifyOrLog(ctx, count > 0 ? `已清理 ${count} 条疑似明文键名的异常条目。` : "未发现异常条目。", "info");
 				return;
 			}
 

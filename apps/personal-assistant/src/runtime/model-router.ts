@@ -26,7 +26,16 @@ export type ModelTaskKind =
 
 export interface ModelRouteDecision {
 	task: ModelTaskKind;
-	lane: "primary" | "async_cloud" | "local_ollama" | "cloud_rerank" | "cloud_vision" | "cloud_judge" | "main" | "auxiliary" | "sidecar";
+	lane:
+		| "primary"
+		| "async_cloud"
+		| "local_ollama"
+		| "cloud_rerank"
+		| "cloud_vision"
+		| "cloud_judge"
+		| "main"
+		| "auxiliary"
+		| "sidecar";
 	provider: string;
 	model: string;
 	thinking: ThinkingLevel;
@@ -121,7 +130,11 @@ export class AsyncCloudBackoffCoordinator {
 	/** Check whether a new background async cloud task is permitted to start right now. */
 	canDispatchBackgroundNow(nowMs = Date.now()):
 		| { allowed: true }
-		| { allowed: false; reason: "foreground_streaming" | "rate_limit_backoff" | "throttled_paused"; retryAfterMs: number } {
+		| {
+				allowed: false;
+				reason: "foreground_streaming" | "rate_limit_backoff" | "throttled_paused";
+				retryAfterMs: number;
+		  } {
 		if (this.pausedAlerted) {
 			return { allowed: false, reason: "throttled_paused", retryAfterMs: 60_000 };
 		}
@@ -139,7 +152,10 @@ export class AsyncCloudBackoffCoordinator {
 	}
 
 	/** Record an HTTP 429 rate limit on background lane; returns true if continuous throttle exceeded 30 minutes. */
-	recordRateLimit429(nowMs = Date.now(), retryAfterHeaderMs?: number): {
+	recordRateLimit429(
+		nowMs = Date.now(),
+		retryAfterHeaderMs?: number,
+	): {
 		backoffMs: number;
 		exceededMaxWindow: boolean;
 	} {
@@ -211,9 +227,7 @@ export class ModelRouter {
 				baseUrl: this.config.models.ollama.baseUrl,
 				temperature: 0,
 				timeoutMs:
-					task === "sidecar"
-						? this.config.models.ollama.sidecarTimeoutMs
-						: this.config.intentRouter.llmTimeoutMs,
+					task === "sidecar" ? this.config.models.ollama.sidecarTimeoutMs : this.config.intentRouter.llmTimeoutMs,
 				catalog: this.getCatalogEntry(model),
 			};
 		}
@@ -310,7 +324,8 @@ export class ModelRouter {
 		if (changed && prevWasThinking !== nextIsThinking) {
 			return {
 				changed: true,
-				cacheRebuildWarning: "思考/非思考模式已切换（静态前缀保持不变，但本次模式切换可能触发一次 Prompt Cache 重建）。",
+				cacheRebuildWarning:
+					"思考/非思考模式已切换（静态前缀保持不变，但本次模式切换可能触发一次 Prompt Cache 重建）。",
 			};
 		}
 		return { changed };

@@ -19,19 +19,12 @@ import { existsSync, readFileSync, rmSync, statfsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { assertConfigHasNoPlaintextKeys, type AssistantConfig } from "../config.ts";
+import { type AssistantConfig, assertConfigHasNoPlaintextKeys } from "../config.ts";
 import type { StaticPrefixSegmentBreakdown } from "../context/system-prompt.ts";
 import type { AssistantError, AssistantErrorCode } from "../errors.ts";
 import { MemoryIndexDatabase } from "../memory/memory-index-db.ts";
-import {
-	DEFAULT_M1_PROFILE_BUDGET_TOKENS,
-	PROFILE_SLOT_KEYS,
-	ProfileStore,
-} from "../memory/profile-store.ts";
-import {
-	KnowledgeDatabase,
-	listWorkspaceExperienceEntries,
-} from "../rag/knowledge-db.ts";
+import { DEFAULT_M1_PROFILE_BUDGET_TOKENS, PROFILE_SLOT_KEYS, ProfileStore } from "../memory/profile-store.ts";
+import { KnowledgeDatabase, listWorkspaceExperienceEntries } from "../rag/knowledge-db.ts";
 import { detectPythonPymupdfRuntime } from "../rag/parser.ts";
 import { openVectorCapableSqlite } from "../rag/sqlite-vec-engine.ts";
 import { SharedOllamaClient } from "../runtime/ollama-client.ts";
@@ -41,8 +34,8 @@ import { DEFAULT_SANDBOX_IMAGE } from "../sandbox/docker-executor.ts";
 import { BUILTIN_PROVIDER_ENV_BLACKLIST, CredentialStore } from "../secrets/credential-store.ts";
 import { detectGitBashPath, type GitBashProbeResult } from "../security/host-exec-policy.ts";
 import type { ToolGovernanceRegistry } from "../tools/registry-governance.ts";
-import { describeOutboundDataFlow } from "./setup.ts";
 import type { WorkspacePaths } from "../workspace.ts";
+import { describeOutboundDataFlow } from "./setup.ts";
 
 export type DoctorStatus = "ok" | "warn" | "fail" | "unconfigured";
 
@@ -155,9 +148,7 @@ export async function runDoctorChecks(
 
 	// 2. DPAPI Credential Store Health & Leftover Plaintext Env / `auth.json` Migration Check (`PA-SEC-08`)
 	const credentialStore =
-		options.credentialStore ??
-		runtime.credentialStore ??
-		new CredentialStore({ filePath: config.credentialsPath });
+		options.credentialStore ?? runtime.credentialStore ?? new CredentialStore({ filePath: config.credentialsPath });
 	const credHealth = credentialStore.verifyHealth();
 	const activeEnvPlaintextKeys = BUILTIN_PROVIDER_ENV_BLACKLIST.filter((k) => Boolean(env[k]?.trim()));
 	const defaultAuthJson = options.authJsonPath ?? join(homedir(), ".pi", "agent", "auth.json");
@@ -185,7 +176,8 @@ export async function runDoctorChecks(
 			name: "Windows DPAPI 凭据库 (credentials.dat)",
 			status: "warn",
 			detail: `DPAPI 凭据库正常（${credHealth.total} 条），但${migrationNotes.join("；")}`,
-			fixHint: "建议通过 /credentials set 迁移至 DPAPI 加密存储后清理宿主明文环境变量与 auth.json（子进程执行时会自动剥离上述环境变量）。",
+			fixHint:
+				"建议通过 /credentials set 迁移至 DPAPI 加密存储后清理宿主明文环境变量与 auth.json（子进程执行时会自动剥离上述环境变量）。",
 		});
 	} else {
 		items.push({
@@ -216,19 +208,13 @@ export async function runDoctorChecks(
 			fixHint: `运行 /credentials set ${primaryCfg.credentialRef} 或运行 /setup 引导加密录入`,
 		});
 	} else if (options.checkDeepSeekLive) {
-		const live = await probeOpenAiModelsEndpoint(
-			primaryCfg.baseUrl,
-			resolvedMain.value,
-			options.fetchFn ?? fetch,
-		);
+		const live = await probeOpenAiModelsEndpoint(primaryCfg.baseUrl, resolvedMain.value, options.fetchFn ?? fetch);
 		items.push({
 			id: "deepseek",
 			name: `主模型与异步模型 (${primaryCfg.provider}/${primaryCfg.modelId})`,
 			status: live.ok ? "ok" : "fail",
 			...(live.ok ? {} : { errorCode: "MODEL_TIMEOUT" as const }),
-			detail: live.ok
-				? `连通正常 (${live.detail}，来源=${resolvedMain.detail})`
-				: `在线探活失败 (${live.detail})`,
+			detail: live.ok ? `连通正常 (${live.detail}，来源=${resolvedMain.detail})` : `在线探活失败 (${live.detail})`,
 			fixHint: live.ok ? undefined : "请检查网络连通性、baseUrl 或重新执行 /credentials set 更新 Key",
 		});
 	} else {
@@ -243,8 +229,22 @@ export async function runDoctorChecks(
 	// Optional Cloud Rerank / Vision / GLM Judge
 	items.push(
 		checkRerankConfig(config, env, credentialStore),
-		checkOptionalModel("vision", "[1B] 云端视觉与扫描页 OCR", config.models.vision, env, credentialStore, options.authJsonPath),
-		checkOptionalModel("judge", "[1C] 异源评估裁判 (GLM Judge)", config.models.judge, env, credentialStore, options.authJsonPath),
+		checkOptionalModel(
+			"vision",
+			"[1B] 云端视觉与扫描页 OCR",
+			config.models.vision,
+			env,
+			credentialStore,
+			options.authJsonPath,
+		),
+		checkOptionalModel(
+			"judge",
+			"[1C] 异源评估裁判 (GLM Judge)",
+			config.models.judge,
+			env,
+			credentialStore,
+			options.authJsonPath,
+		),
 	);
 
 	// 4. Local Ollama (loopback proxy bypass + `OLLAMA_MAX_LOADED_MODELS >= 2` + `qwen3-4b` + `bge-m3`)
@@ -267,7 +267,8 @@ export async function runDoctorChecks(
 		if (missing.length > 0 || ollamaHealth.maxLoadedModelsEnvOk === false) {
 			const issues: string[] = [];
 			if (missing.length > 0) issues.push(`缺少模型: ${missing.join(", ")}`);
-			if (ollamaHealth.maxLoadedModelsEnvOk === false) issues.push("环境变量 OLLAMA_MAX_LOADED_MODELS < 2（双模型并发易反复换入换出显存）");
+			if (ollamaHealth.maxLoadedModelsEnvOk === false)
+				issues.push("环境变量 OLLAMA_MAX_LOADED_MODELS < 2（双模型并发易反复换入换出显存）");
 			items.push({
 				id: "ollama",
 				name: `本地 Ollama (${ollamaCfg.baseUrl})`,
@@ -297,7 +298,10 @@ export async function runDoctorChecks(
 	// 6. Stale `state/writer.lock` Inspection & Optional Cleanup
 	if (existsSync(workspace.writerLockFile)) {
 		try {
-			const rawLock = JSON.parse(readFileSync(workspace.writerLockFile, "utf8")) as { pid?: number; startedAt?: string };
+			const rawLock = JSON.parse(readFileSync(workspace.writerLockFile, "utf8")) as {
+				pid?: number;
+				startedAt?: string;
+			};
 			const alive = typeof rawLock.pid === "number" ? isProcessAlive(rawLock.pid, rawLock.startedAt) : false;
 			if (!alive) {
 				if (options.autoRepair) {
@@ -353,7 +357,10 @@ export async function runDoctorChecks(
 	if (existsSync(workspace.stateDbPath) || runtime.stateDb) {
 		let tempDb: StateDatabase | undefined;
 		try {
-			const db = runtime.stateDb ?? (tempDb = new StateDatabase(workspace.stateDbPath));
+			if (!runtime.stateDb) {
+				tempDb = new StateDatabase(workspace.stateDbPath);
+			}
+			const db = runtime.stateDb ?? tempDb!;
 			const integrity = db.checkIntegrity();
 			if (!integrity.ok) {
 				if (tempDb) {
@@ -585,7 +592,8 @@ export function attachDoctorCommand(
 	options: RunDoctorOptions = {},
 ): void {
 	pi.registerCommand("doctor", {
-		description: "全系统确定性体检与坏库自愈（支持 --live 在线探活 API，--repair 自动清理僵尸锁与备份重建损坏的 state.sqlite）",
+		description:
+			"全系统确定性体检与坏库自愈（支持 --live 在线探活 API，--repair 自动清理僵尸锁与备份重建损坏的 state.sqlite）",
 		handler: async (args, ctx) => {
 			const checkDeepSeekLive = args.includes("--live");
 			const autoRepair = args.includes("--repair");
@@ -645,7 +653,16 @@ function checkRerankConfig(
 function checkOptionalModel(
 	id: string,
 	name: string,
-	cfg: { provider?: string; baseUrl?: string; apiKeyEnv?: string; credentialRef?: string; modelId?: string; model?: string } | undefined,
+	cfg:
+		| {
+				provider?: string;
+				baseUrl?: string;
+				apiKeyEnv?: string;
+				credentialRef?: string;
+				modelId?: string;
+				model?: string;
+		  }
+		| undefined,
 	env: NodeJS.ProcessEnv,
 	credentialStore: CredentialStore,
 	authJsonPath?: string,
@@ -722,10 +739,7 @@ function checkNodeAndSqliteVec(): DoctorCheckItem {
 	};
 }
 
-function checkPythonAndGitBash(
-	env: NodeJS.ProcessEnv,
-	gitBashProbe?: () => GitBashProbeResult,
-): DoctorCheckItem {
+function checkPythonAndGitBash(env: NodeJS.ProcessEnv, gitBashProbe?: () => GitBashProbeResult): DoctorCheckItem {
 	const py = detectPythonPymupdfRuntime();
 	const gitBash = gitBashProbe ? gitBashProbe() : detectGitBashPath({ env });
 
@@ -806,20 +820,18 @@ function checkDerivedIndexes(
 	let tempKDb: KnowledgeDatabase | undefined;
 	let tempMDb: MemoryIndexDatabase | undefined;
 	try {
-		const kDb =
-			runtime.knowledgeDb ??
-			(hasKnowledgeDb
-				? (tempKDb = new KnowledgeDatabase(workspace.knowledgeDbPath, {
-						embeddingModel: config.models.ollama.embeddingModel,
-					}))
-				: undefined);
-		const mDb =
-			runtime.memoryIndexDb ??
-			(hasMemoryDb
-				? (tempMDb = new MemoryIndexDatabase(workspace.memoryIndexDbPath, {
-						embeddingModel: config.models.ollama.embeddingModel,
-					}))
-				: undefined);
+		if (!runtime.knowledgeDb && hasKnowledgeDb) {
+			tempKDb = new KnowledgeDatabase(workspace.knowledgeDbPath, {
+				embeddingModel: config.models.ollama.embeddingModel,
+			});
+		}
+		if (!runtime.memoryIndexDb && hasMemoryDb) {
+			tempMDb = new MemoryIndexDatabase(workspace.memoryIndexDbPath, {
+				embeddingModel: config.models.ollama.embeddingModel,
+			});
+		}
+		const kDb = runtime.knowledgeDb ?? tempKDb;
+		const mDb = runtime.memoryIndexDb ?? tempMDb;
 
 		const kCheck = kDb?.checkIntegrity();
 		const mCheck = mDb?.checkIntegrity();
@@ -869,10 +881,7 @@ function checkDerivedIndexes(
 	}
 }
 
-function checkMemoryAndExperienceHealth(
-	workspace: WorkspacePaths,
-	existingStore?: ProfileStore,
-): DoctorCheckItem {
+function checkMemoryAndExperienceHealth(workspace: WorkspacePaths, existingStore?: ProfileStore): DoctorCheckItem {
 	const store =
 		existingStore ??
 		new ProfileStore({
@@ -889,7 +898,8 @@ function checkMemoryAndExperienceHealth(
 			status: "fail",
 			errorCode: "CONFIG_INVALID",
 			detail: `检测到损坏的 M1 画像 YAML 槽位（已安全降级跳过并阻断自动覆盖）：${corrupted.map((c) => `${c.slotKey} (${c.error.message})`).join("；")}`,
-			fixHint: "修复对应 knowledge/memory/profile/<slot>.yaml 的 YAML 语法或在 knowledge/ 仓库执行 git checkout -- 恢复",
+			fixHint:
+				"修复对应 knowledge/memory/profile/<slot>.yaml 的 YAML 语法或在 knowledge/ 仓库执行 git checkout -- 恢复",
 		};
 	}
 
@@ -989,7 +999,8 @@ function checkKnowledgeGitRepo(knowledgeDir: string): DoctorCheckItem {
 				name: "知识库 Git 仓库 (knowledge/)",
 				status: "warn",
 				detail: `branch=${branch}；⚠️ 检测到 knowledge/memory/ 下存在 ${dirtyMemoryFiles.length} 个未提交状态文件 (${dirtyMemoryFiles.slice(0, 3).join(", ")})；notes/ 手写未提交变更=${dirtyNotesOrOtherFiles.length} 个`,
-				fixHint: "检查是否有手动编辑未提交的 memory/ YAML 文件，可在 knowledge/ 目录执行 git status / git commit 收口",
+				fixHint:
+					"检查是否有手动编辑未提交的 memory/ YAML 文件，可在 knowledge/ 目录执行 git status / git commit 收口",
 			};
 		}
 

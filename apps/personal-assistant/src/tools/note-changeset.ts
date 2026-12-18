@@ -45,7 +45,11 @@ export interface PreparedChangesetItem {
 	beforeBuffer: Buffer | null;
 	nextContent: string | null;
 	unifiedDiff: string;
-	requiresApprovalReason: "experience_mandatory" | "existing_note_mutation" | "turn_new_note_quota_exceeded" | "exempt_new_note";
+	requiresApprovalReason:
+		| "experience_mandatory"
+		| "existing_note_mutation"
+		| "turn_new_note_quota_exceeded"
+		| "exempt_new_note";
 	validationWarnings: string[];
 }
 
@@ -114,7 +118,11 @@ export function resolveScopedNoteOrExperiencePath(
 	workspace: WorkspacePaths,
 	rawPath: string,
 ): { zone: "notes" | "experience"; absPath: string; relToWorkspace: string; relToKnowledge: string } {
-	let cleaned = rawPath.trim().replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+	let cleaned = rawPath
+		.trim()
+		.replace(/\\/g, "/")
+		.replace(/^\.\/+/, "")
+		.replace(/^\/+/, "");
 	if (cleaned.toLowerCase().startsWith("notes/")) {
 		cleaned = `knowledge/${cleaned}`;
 	} else if (cleaned.toLowerCase().startsWith("experience/")) {
@@ -140,10 +148,7 @@ export function resolveScopedNoteOrExperiencePath(
 	const relLow = relToKnowledge.toLowerCase();
 	if (relLow.startsWith("notes/")) {
 		if (basename(relLow) === "_index.md") {
-			throw new AssistantError(
-				"SECURITY_BLOCKED",
-				"禁止通过变更集直接覆盖自动维护的 knowledge/notes/_index.md。",
-			);
+			throw new AssistantError("SECURITY_BLOCKED", "禁止通过变更集直接覆盖自动维护的 knowledge/notes/_index.md。");
 		}
 		return { zone: "notes", absPath, relToWorkspace, relToKnowledge };
 	}
@@ -290,17 +295,17 @@ export class NoteChangesetController {
 				);
 			}
 			if ((rawOp.op === "update" || rawOp.op === "delete") && existingDiskFile === null) {
-				throw new AssistantError(
-					"FILE_STALE_READ",
-					`${rawOp.op} 失败：目标文件不存在 ${scoped.relToWorkspace}。`,
-				);
+				throw new AssistantError("FILE_STALE_READ", `${rawOp.op} 失败：目标文件不存在 ${scoped.relToWorkspace}。`);
 			}
 
 			let nextContent: string | null = null;
 			let validationWarnings: string[] = [];
 			if (rawOp.op !== "delete") {
 				if (typeof rawOp.content !== "string") {
-					throw new AssistantError("CONFIG_INVALID", `${rawOp.op} 操作必须提供字符串 content：${scoped.relToWorkspace}`);
+					throw new AssistantError(
+						"CONFIG_INVALID",
+						`${rawOp.op} 操作必须提供字符串 content：${scoped.relToWorkspace}`,
+					);
 				}
 				nextContent = rawOp.content;
 				validationWarnings = validateMarkdownFrontmatterAndExperience(
@@ -322,11 +327,7 @@ export class NoteChangesetController {
 				requiresApprovalReason = "existing_note_mutation";
 			}
 
-			const unifiedDiff = generateUnifiedPatch(
-				scoped.relToWorkspace,
-				beforeText,
-				nextContent ?? "",
-			);
+			const unifiedDiff = generateUnifiedPatch(scoped.relToWorkspace, beforeText, nextContent ?? "");
 
 			prepared.push({
 				op: rawOp.op,
@@ -546,7 +547,9 @@ async function interactiveTuiChangesetApprover(
 				`[${targetItem.op.toUpperCase()}] ${targetItem.relToWorkspace}\n\n${renderedDiff}`,
 				[
 					"返回变更集列表 (Keep)",
-					isExcluded ? `恢复包含此文件 (${targetItem.relToWorkspace})` : `排除此文件 (${targetItem.relToWorkspace})`,
+					isExcluded
+						? `恢复包含此文件 (${targetItem.relToWorkspace})`
+						: `排除此文件 (${targetItem.relToWorkspace})`,
 				],
 			);
 			if (subChoice?.startsWith("排除此文件")) {
@@ -587,7 +590,10 @@ function collectBrokenWikilinks(
 	for (const item of items) {
 		if (item.op === "delete" || !item.nextContent || !item.relToWorkspace.toLowerCase().endsWith(".md")) continue;
 		for (const link of extractMarkdownWikilinks(item.nextContent)) {
-			const normLink = link.replace(/\.md$/i, "").replace(/^notes\//i, "").toLowerCase();
+			const normLink = link
+				.replace(/\.md$/i, "")
+				.replace(/^notes\//i, "")
+				.toLowerCase();
 			const linkBase = basename(normLink);
 			if (!existingStems.has(normLink) && !existingStems.has(linkBase)) {
 				broken.push({ file: item.relToWorkspace, target: link });
@@ -604,9 +610,12 @@ const ApplyNoteChangesetParams = Type.Object({
 				description: "文件操作类型：create（新建）| update（修改）| delete（删除）",
 			}),
 			path: Type.String({
-				description: "目标路径（仅限 knowledge/notes/** 或 knowledge/experience/*.md，支持简写 notes/... 或 experience/...）",
+				description:
+					"目标路径（仅限 knowledge/notes/** 或 knowledge/experience/*.md，支持简写 notes/... 或 experience/...）",
 			}),
-			content: Type.Optional(Type.String({ description: "create 或 update 时的完整文件内容（含 YAML frontmatter）" })),
+			content: Type.Optional(
+				Type.String({ description: "create 或 update 时的完整文件内容（含 YAML frontmatter）" }),
+			),
 		}),
 		{ minItems: 1, description: "本批原子变更操作列表" },
 	),
@@ -634,7 +643,8 @@ export function attachNoteChangesetModule(
 		label: "Apply Knowledge Note Changeset",
 		description:
 			"在单仓无分支（main）下新建、修改或批量整理个人笔记（knowledge/notes/）与行动经验（knowledge/experience/）：notes/ 单轮新建 <=3 篇免弹窗直写，修改已有笔记、超 3 篇批量新建或任何 experience/*.md 变更均展示 Diff 汇总审批，锁 base_sha256 防 TOCTOU 覆盖，写后自动刷新 _index.md、同步 FTS5 并提交 Git。",
-		promptSnippet: "受控新建/修改/批量整理 knowledge/notes/ 笔记与 experience/ 行动经验（含 TOCTOU 保护与即时索引同步）",
+		promptSnippet:
+			"受控新建/修改/批量整理 knowledge/notes/ 笔记与 experience/ 行动经验（含 TOCTOU 保护与即时索引同步）",
 		parameters: ApplyNoteChangesetParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const res = await controller.executeChangeset(params.operations, params.commitMessage, ctx);

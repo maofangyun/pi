@@ -13,8 +13,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantConfig } from "../config.ts";
 import {
 	type KnowledgeDatabase,
-	scanWhitelistedWorkspaceFiles,
 	type SyncWorkspaceIndexOptions,
+	scanWhitelistedWorkspaceFiles,
 } from "../rag/knowledge-db.ts";
 import type { OcrCacheStore } from "../rag/ocr-cache.ts";
 import { detectPythonPymupdfRuntime } from "../rag/parser.ts";
@@ -68,16 +68,7 @@ export interface SetupImportReport {
 	summary: string;
 }
 
-const SUPPORTED_1A_1B_EXTENSIONS = new Set([
-	".md",
-	".txt",
-	".pdf",
-	".docx",
-	".pptx",
-	".html",
-	".htm",
-	".epub",
-]);
+const SUPPORTED_1A_1B_EXTENSIONS = new Set([".md", ".txt", ".pdf", ".docx", ".pptx", ".html", ".htm", ".epub"]);
 const SUPPORTED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
 /**
@@ -98,7 +89,8 @@ export function describeOutboundDataFlow(config: AssistantConfig): OutboundChann
 				config.flags.reranker && config.models.rerank.enabled
 					? `${config.models.rerank.provider ?? "cloud"}/${config.models.rerank.modelId ?? "bge-reranker-v2-m3"}`
 					: "未启用（使用本地 RRF 排序）",
-			outboundDataDescription: "仅在 search_knowledge 检索时发送当前查询词与本地粗排 Top-20 文本片段（3s 超时自动回退本地 RRF）。",
+			outboundDataDescription:
+				"仅在 search_knowledge 检索时发送当前查询词与本地粗排 Top-20 文本片段（3s 超时自动回退本地 RRF）。",
 		},
 		{
 			channel: "[1B] 云端视觉与扫描页 OCR",
@@ -107,7 +99,8 @@ export function describeOutboundDataFlow(config: AssistantConfig): OutboundChann
 				config.models.vision?.modelId || config.models.vision?.model
 					? `${config.models.vision.provider ?? "vision"}/${config.models.vision.modelId ?? config.models.vision.model}`
 					: "未配置（扫描页记入 pending_ocr_pages 跳过）",
-			outboundDataDescription: "仅对图片笔记或 <30 字/页的 PDF 扫描页外发渲染页图（单文件 >10 页受成本闸门硬拦截，结果持久缓存至 parsed_cache）。",
+			outboundDataDescription:
+				"仅对图片笔记或 <30 字/页的 PDF 扫描页外发渲染页图（单文件 >10 页受成本闸门硬拦截，结果持久缓存至 parsed_cache）。",
 		},
 		{
 			channel: "[1C] 异源评估裁判 (GLM Judge)",
@@ -126,10 +119,7 @@ export function describeOutboundDataFlow(config: AssistantConfig): OutboundChann
  * Scan ONLY the 3 whitelisted directories (`knowledge/notes/`, `knowledge/experience/`, `evidence/raw_docs/`)
  * to estimate counts, format distribution, duration, and `[1B]` OCR cost.
  */
-export function scanSetupPreflight(
-	workspace: WorkspacePaths,
-	cloudOcrEnabled = false,
-): SetupPreflightScan {
+export function scanSetupPreflight(workspace: WorkspacePaths, cloudOcrEnabled = false): SetupPreflightScan {
 	const files = scanWhitelistedWorkspaceFiles(workspace);
 	const formatCounts: Record<string, number> = {};
 	const unsupportedFiles: string[] = [];
@@ -154,9 +144,7 @@ export function scanSetupPreflight(
 	}
 
 	const estimatedMinutes = Math.max(1, Math.ceil((supportedFiles * 0.35 + pdfCount * 1.2) / 60));
-	const estimatedCloudOcrCny = cloudOcrEnabled
-		? Math.round((imageNotesCount + pdfCount * 2) * 0.02 * 100) / 100
-		: 0;
+	const estimatedCloudOcrCny = cloudOcrEnabled ? Math.round((imageNotesCount + pdfCount * 2) * 0.02 * 100) / 100 : 0;
 
 	return {
 		totalFiles: files.length,
@@ -217,7 +205,9 @@ export async function runSetupImport(
 
 	const warnings = [...syncSummary.warnings];
 	if (!pyStatus.available) {
-		warnings.push("未检测到 python3 + pymupdf（pip install pymupdf），PDF 文件已标记 skipped_missing_parser 暂跳，安装后运行 /reindex 即可自动补建。");
+		warnings.push(
+			"未检测到 python3 + pymupdf（pip install pymupdf），PDF 文件已标记 skipped_missing_parser 暂跳，安装后运行 /reindex 即可自动补建。",
+		);
 	}
 	if (!dockerIsolated) {
 		warnings.push(
@@ -273,7 +263,8 @@ export interface AttachSetupCommandDeps {
  */
 export function attachSetupCommand(pi: ExtensionAPI, deps: AttachSetupCommandDeps): void {
 	pi.registerCommand("setup", {
-		description: "分级可跳过首次配置与冷启动导入向导（核心3项：DeepSeek DPAPI凭证 / 本地Ollama双模型 / 四区目录与白名单断点续建；支持 --yes --max <n>）",
+		description:
+			"分级可跳过首次配置与冷启动导入向导（核心3项：DeepSeek DPAPI凭证 / 本地Ollama双模型 / 四区目录与白名单断点续建；支持 --yes --max <n>）",
 		handler: async (args, ctx) => {
 			if (deps.writerLock && !deps.writerLock.canWriteWorkspace()) {
 				const msg = "当前实例未持有 state/writer.lock（另一存活实例正在运行），请关闭另一实例后再运行 /setup。";
@@ -298,10 +289,10 @@ export function attachSetupCommand(pi: ExtensionAPI, deps: AttachSetupCommandDep
 			);
 
 			if (!hasDeepSeekKey && !autoConfirm && ctx.hasUI) {
-				const keyChoice = await ctx.ui.select(
-					`[1/3 核心项] 未检测到主模型 DeepSeek API Key (${primaryRef})`,
-					["现在加密录入 API Key (Windows DPAPI)", "暂时跳过（稍后通过 /credentials set 录入）"],
-				);
+				const keyChoice = await ctx.ui.select(`[1/3 核心项] 未检测到主模型 DeepSeek API Key (${primaryRef})`, [
+					"现在加密录入 API Key (Windows DPAPI)",
+					"暂时跳过（稍后通过 /credentials set 录入）",
+				]);
 				if (keyChoice?.startsWith("现在加密录入")) {
 					const entered = await ctx.ui.input(`请输入 ${primaryRef} 的 API Key（将通过本机 DPAPI 加密落盘）:`);
 					if (entered?.trim()) {

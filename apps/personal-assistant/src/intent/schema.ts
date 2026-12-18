@@ -22,11 +22,7 @@ export const validateLLMIntentPayload = Compile(LLMIntentPayloadSchema);
 // Reserved Phase 2 ActionBudget intent shape (PA-RUN-06 hook point)
 export const BudgetIntentItemSchema = Type.Object(
 	{
-		op: Type.Union([
-			Type.Literal("add_or_tighten"),
-			Type.Literal("request_relax"),
-			Type.Literal("request_clear"),
-		]),
+		op: Type.Union([Type.Literal("add_or_tighten"), Type.Literal("request_relax"), Type.Literal("request_clear")]),
 		label: Type.String(),
 		limit: Type.Optional(Type.Integer({ minimum: 0 })),
 		scope: Type.Optional(Type.Union([Type.Literal("session"), Type.Literal("run")])),

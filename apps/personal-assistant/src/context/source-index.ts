@@ -18,7 +18,16 @@ export type SourceEntryKind =
 	| "artifact"
 	| "failed_command";
 
-export type SourceEntryOp = "read" | "write" | "edit" | "create" | "search" | "fetch" | "spill" | "user_mention" | "exec_fail";
+export type SourceEntryOp =
+	| "read"
+	| "write"
+	| "edit"
+	| "create"
+	| "search"
+	| "fetch"
+	| "spill"
+	| "user_mention"
+	| "exec_fail";
 
 export interface SourceIndexEntry {
 	kind: SourceEntryKind;
@@ -78,9 +87,7 @@ export class SourceIndexStore {
 			input.kind === "memory_card" ||
 			input.kind === "failed_command" ||
 			/^https?:\/\//i.test(input.key);
-		const normPath = !isUrlOrId
-			? input.normalizedPath ?? normalizeWindowsPath(input.key, baseDir)
-			: undefined;
+		const normPath = !isUrlOrId ? (input.normalizedPath ?? normalizeWindowsPath(input.key, baseDir)) : undefined;
 		const mapKey = `${input.kind}:${normPath ?? input.key.trim()}`;
 
 		const existing = this.entries.get(mapKey);
@@ -100,8 +107,7 @@ export class SourceIndexStore {
 			write: 5,
 			create: 6,
 		};
-		const nextOp =
-			existing && opRank[existing.op] > opRank[input.op] ? existing.op : input.op;
+		const nextOp = existing && opRank[existing.op] > opRank[input.op] ? existing.op : input.op;
 
 		const merged: SourceIndexEntry = {
 			kind: input.kind,
@@ -109,11 +115,11 @@ export class SourceIndexStore {
 			...(normPath ? { normalizedPath: normPath } : {}),
 			op: nextOp,
 			...(mergedPages.length > 0 ? { pages: mergedPages } : {}),
-			...(input.totalPages ?? existing?.totalPages
+			...((input.totalPages ?? existing?.totalPages)
 				? { totalPages: input.totalPages ?? existing?.totalPages }
 				: {}),
 			...(mergedHeadings.length > 0 ? { headings: mergedHeadings } : {}),
-			...(input.errorCode ?? existing?.errorCode ? { errorCode: input.errorCode ?? existing?.errorCode } : {}),
+			...((input.errorCode ?? existing?.errorCode) ? { errorCode: input.errorCode ?? existing?.errorCode } : {}),
 			turnSeq,
 		};
 
@@ -136,7 +142,7 @@ export class SourceIndexStore {
 					for (const raw of data.entries) {
 						if (typeof raw === "object" && raw !== null && typeof (raw as { kind?: unknown }).kind === "string") {
 							const r = raw as Partial<SourceIndexEntry> & { path?: string };
-							const key = typeof r.key === "string" ? r.key : (typeof r.path === "string" ? r.path : "");
+							const key = typeof r.key === "string" ? r.key : typeof r.path === "string" ? r.path : "";
 							if (!key) continue;
 							this.record({
 								kind: r.kind as SourceEntryKind,
@@ -171,7 +177,11 @@ export class SourceIndexStore {
 	renderForCompactionView(maxTokens = 800): { text: string; tokens: number; foldedReadOnlyCount: number } {
 		const all = this.getAllEntries();
 		if (all.length === 0) {
-			return { text: "(暂无外部来源记录)", tokens: estimateTextTokens("(暂无外部来源记录)"), foldedReadOnlyCount: 0 };
+			return {
+				text: "(暂无外部来源记录)",
+				tokens: estimateTextTokens("(暂无外部来源记录)"),
+				foldedReadOnlyCount: 0,
+			};
 		}
 
 		const priorityScore = (e: SourceIndexEntry): number => {

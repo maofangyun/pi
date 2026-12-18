@@ -82,7 +82,9 @@ export class IntentTelemetry {
 		this.badCaseCount += 1;
 		const matchedEnv =
 			input.envelope ??
-			[...this.history].reverse().find((e) => e.sessionId === input.sessionId && e.memorySignal.hasProfileWriteSignal);
+			[...this.history]
+				.reverse()
+				.find((e) => e.sessionId === input.sessionId && e.memorySignal.hasProfileWriteSignal);
 		const record: IntentBadCaseRecord = {
 			ts: new Date().toISOString(),
 			...input,

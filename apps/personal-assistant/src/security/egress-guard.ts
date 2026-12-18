@@ -39,7 +39,14 @@ export interface AttachEgressGuardOptions {
 }
 
 const EGRESS_TOOLS = new Set(["fetch_url", "web_search", "mcp_call"]);
-const PRIVATE_READ_TOOLS = new Set(["read", "grep", "search_knowledge", "search_memory", "memory_search", "memory_get"]);
+const PRIVATE_READ_TOOLS = new Set([
+	"read",
+	"grep",
+	"search_knowledge",
+	"search_memory",
+	"memory_search",
+	"memory_get",
+]);
 const MAX_STORED_NGRAMS = 50_000;
 const DEFAULT_NGRAM_SIZE = 12;
 
@@ -94,7 +101,8 @@ export class EgressGuard {
 	constructor(policy: Partial<EgressPolicyConfig> = {}, onAuditEvent?: (event: EgressAuditEvent) => void) {
 		const allowDomains = policy.allowDomains ?? policy.allowedDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.allowDomains;
 		const denyDomains = policy.denyDomains ?? policy.blockedDomains ?? DEFAULT_EGRESS_POLICY_CONFIG.denyDomains;
-		const maxParamLength = policy.maxParamLength ?? policy.maxUrlLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxParamLength;
+		const maxParamLength =
+			policy.maxParamLength ?? policy.maxUrlLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxParamLength;
 		const maxBodyLength = policy.maxBodyLength ?? policy.maxBodyBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyLength;
 		this.policy = {
 			allowedDomains: allowDomains,

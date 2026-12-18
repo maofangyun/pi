@@ -251,7 +251,8 @@ export function relocateInputImagesToArtifacts(options: {
 
 	// 1. Detect pi TUI clipboard temporary image paths in `event.text` (`os.tmpdir()/pi-clipboard-*`)
 	const tmpNormPrefix = tmpdir().replace(/\\/g, "/").toLowerCase();
-	const clipboardRegex = /(?:[A-Za-z]:[\\/][^\s"'`<>|]*pi-clipboard-[^\s"'`<>|]+\.(?:png|jpg|jpeg|webp|gif)|\/[^\s"'`<>|]*pi-clipboard-[^\s"'`<>|]+\.(?:png|jpg|jpeg|webp|gif))/gi;
+	const clipboardRegex =
+		/(?:[A-Za-z]:[\\/][^\s"'`<>|]*pi-clipboard-[^\s"'`<>|]+\.(?:png|jpg|jpeg|webp|gif)|\/[^\s"'`<>|]*pi-clipboard-[^\s"'`<>|]+\.(?:png|jpg|jpeg|webp|gif))/gi;
 
 	updatedText = updatedText.replace(clipboardRegex, (matchedPath) => {
 		const candidateNorm = matchedPath.replace(/\\/g, "/").toLowerCase();
@@ -285,7 +286,9 @@ export function relocateInputImagesToArtifacts(options: {
 			const relPath = `evidence/artifacts/${safeSession}/${fileName}`;
 			spilledRelPaths.push(relPath);
 			if (!options.primarySupportsImage) {
-				notices.push(`[附带图片已保存至: ${relPath}（${img.mimeType}, ${formatSize(buf.byteLength)}）；${hintSuffix}]`);
+				notices.push(
+					`[附带图片已保存至: ${relPath}（${img.mimeType}, ${formatSize(buf.byteLength)}）；${hintSuffix}]`,
+				);
 			}
 		}
 	}

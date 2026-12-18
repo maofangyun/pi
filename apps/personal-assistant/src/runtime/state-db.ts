@@ -245,12 +245,21 @@ export class StateDatabase {
 
 	private openAndInit(dbPath: string): DatabaseSync {
 		const db = new DatabaseSync(dbPath);
-		db.exec("PRAGMA journal_mode = WAL;");
-		db.exec("PRAGMA busy_timeout = 5000;");
-		db.exec("PRAGMA synchronous = NORMAL;");
-		db.exec("PRAGMA foreign_keys = ON;");
-		db.exec(STATE_DB_DDL);
-		return db;
+		try {
+			db.exec("PRAGMA journal_mode = WAL;");
+			db.exec("PRAGMA busy_timeout = 5000;");
+			db.exec("PRAGMA synchronous = NORMAL;");
+			db.exec("PRAGMA foreign_keys = ON;");
+			db.exec(STATE_DB_DDL);
+			return db;
+		} catch (error) {
+			try {
+				db.close();
+			} catch {
+				// Best-effort handle release on Windows before rethrowing
+			}
+			throw error;
+		}
 	}
 
 	getDbPath(): string {
@@ -315,14 +324,7 @@ export class StateDatabase {
 				`INSERT INTO sessions(session_id, project_key, project_label, title, created_at, updated_at, archived_at)
 				 VALUES (?, ?, ?, ?, ?, ?, NULL)`,
 			)
-			.run(
-				input.sessionId,
-				input.projectKey,
-				input.projectLabel ?? null,
-				input.title ?? null,
-				now,
-				now,
-			);
+			.run(input.sessionId, input.projectKey, input.projectLabel ?? null, input.title ?? null, now, now);
 		return {
 			sessionId: input.sessionId,
 			projectKey: input.projectKey,
@@ -341,12 +343,14 @@ export class StateDatabase {
 		return row ? mapSessionRow(row) : undefined;
 	}
 
-	listSessions(filter: {
-		projectKey?: string | null;
-		includeNullProject?: boolean;
-		query?: string;
-		archivedMode?: "active_only" | "archived_only" | "all";
-	} = {}): SessionRow[] {
+	listSessions(
+		filter: {
+			projectKey?: string | null;
+			includeNullProject?: boolean;
+			query?: string;
+			archivedMode?: "active_only" | "archived_only" | "all";
+		} = {},
+	): SessionRow[] {
 		const clauses: string[] = [];
 		const params: Array<string | number | null> = [];
 		const mode = filter.archivedMode ?? "active_only";
@@ -425,9 +429,9 @@ export class StateDatabase {
 
 	getLiveSessionLeases(sessionId: string, isAlive: ProcessLivenessChecker = isProcessAlive): ActiveSessionLeaseRow[] {
 		this.pruneDeadLeases(isAlive);
-		const rows = this.db
-			.prepare(`SELECT * FROM active_sessions WHERE session_id = ?`)
-			.all(sessionId) as Array<Record<string, unknown>>;
+		const rows = this.db.prepare(`SELECT * FROM active_sessions WHERE session_id = ?`).all(sessionId) as Array<
+			Record<string, unknown>
+		>;
 		return rows.map((raw) => ({
 			sessionId: String(raw.session_id),
 			pid: Number(raw.pid),
@@ -447,7 +451,9 @@ export class StateDatabase {
 			this.db.prepare(`DELETE FROM sessions WHERE session_id = ?`).run(sessionId);
 
 			// Clear dangling session quote pointers in profile_candidates WITHOUT decrementing distinct_sessions
-			const cands = this.db.prepare(`SELECT candidate_id, evidence_quotes_json FROM profile_candidates`).all() as Array<{
+			const cands = this.db
+				.prepare(`SELECT candidate_id, evidence_quotes_json FROM profile_candidates`)
+				.all() as Array<{
 				candidate_id: string;
 				evidence_quotes_json: string;
 			}>;
@@ -612,7 +618,9 @@ export class StateDatabase {
 		};
 	}
 
-	listDistillJobs(filter: { status?: DistillJobStatus; jobType?: DistillJobType; sessionId?: string } = {}): DistillJobRow[] {
+	listDistillJobs(
+		filter: { status?: DistillJobStatus; jobType?: DistillJobType; sessionId?: string } = {},
+	): DistillJobRow[] {
 		const clauses: string[] = [];
 		const params: string[] = [];
 		if (filter.status) {
@@ -745,9 +753,10 @@ export class StateDatabase {
 
 	/** Aggregate `distill_jobs` counts by status for `/doctor` health reporting. */
 	getDistillQueueStats(): { pending: number; running: number; done: number; failed: number } {
-		const rows = this.db
-			.prepare(`SELECT status, COUNT(*) AS cnt FROM distill_jobs GROUP BY status`)
-			.all() as Array<{ status: string; cnt: number }>;
+		const rows = this.db.prepare(`SELECT status, COUNT(*) AS cnt FROM distill_jobs GROUP BY status`).all() as Array<{
+			status: string;
+			cnt: number;
+		}>;
 		const stats = { pending: 0, running: 0, done: 0, failed: 0 };
 		for (const r of rows) {
 			if (r.status === "pending") stats.pending = Number(r.cnt);
@@ -870,7 +879,9 @@ export class StateDatabase {
 			);
 	}
 
-	listProfileCandidates(filter: { slotKey?: string; status?: ProfileCandidateRow["status"] } = {}): ProfileCandidateRow[] {
+	listProfileCandidates(
+		filter: { slotKey?: string; status?: ProfileCandidateRow["status"] } = {},
+	): ProfileCandidateRow[] {
 		const clauses: string[] = [];
 		const params: string[] = [];
 		if (filter.slotKey) {
@@ -937,7 +948,9 @@ export class StateDatabase {
 					| Record<string, unknown>
 					| undefined)
 			: (this.db
-					.prepare(`SELECT * FROM profile_mutations WHERE undone_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+					.prepare(
+						`SELECT * FROM profile_mutations WHERE undone_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+					)
 					.get() as Record<string, unknown> | undefined);
 		return raw ? mapMutationRow(raw) : undefined;
 	}
@@ -959,10 +972,12 @@ export class StateDatabase {
 	// 6. Idempotency Ledger & 1C Hook Script Hashes
 	// -------------------------------------------------------------------------
 
-	getIdempotencyRecord(key: string): { key: string; runId: string; toolName: string; resultSummary: string | null } | undefined {
-		const raw = this.db
-			.prepare(`SELECT * FROM idempotency_ledger WHERE idempotency_key = ?`)
-			.get(key) as Record<string, unknown> | undefined;
+	getIdempotencyRecord(
+		key: string,
+	): { key: string; runId: string; toolName: string; resultSummary: string | null } | undefined {
+		const raw = this.db.prepare(`SELECT * FROM idempotency_ledger WHERE idempotency_key = ?`).get(key) as
+			| Record<string, unknown>
+			| undefined;
 		if (!raw) return undefined;
 		return {
 			key: String(raw.idempotency_key),
@@ -972,7 +987,13 @@ export class StateDatabase {
 		};
 	}
 
-	recordIdempotency(key: string, runId: string, toolName: string, resultSummary?: string, nowIso = new Date().toISOString()): void {
+	recordIdempotency(
+		key: string,
+		runId: string,
+		toolName: string,
+		resultSummary?: string,
+		nowIso = new Date().toISOString(),
+	): void {
 		this.db
 			.prepare(
 				`INSERT OR REPLACE INTO idempotency_ledger(idempotency_key, run_id, tool_name, result_summary, created_at)
@@ -1033,10 +1054,9 @@ export function rebuildCorruptedStateDb(options: {
 					timestamp?: string;
 				};
 				const sessionId =
-					typeof first.id === "string" && first.id.trim().length > 0
-						? first.id.trim()
-						: basename(file, ".jsonl");
-				const sessionCwd = typeof first.cwd === "string" && first.cwd.trim().length > 0 ? first.cwd : options.workspaceRoot;
+					typeof first.id === "string" && first.id.trim().length > 0 ? first.id.trim() : basename(file, ".jsonl");
+				const sessionCwd =
+					typeof first.cwd === "string" && first.cwd.trim().length > 0 ? first.cwd : options.workspaceRoot;
 				const proj = computeProjectIdentity(sessionCwd, options.workspaceRoot);
 				const createdAt = typeof first.timestamp === "string" ? first.timestamp : now.toISOString();
 
@@ -1069,7 +1089,9 @@ export function rebuildCorruptedStateDb(options: {
 									? rawContent
 									: Array.isArray(rawContent)
 										? rawContent
-												.map((b: { type?: string; text?: string }) => (b.type === "text" ? (b.text ?? "") : ""))
+												.map((b: { type?: string; text?: string }) =>
+													b.type === "text" ? (b.text ?? "") : "",
+												)
 												.join(" ")
 										: "";
 							title = text.replace(/\s+/g, " ").trim().slice(0, 48) || null;

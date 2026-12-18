@@ -118,7 +118,9 @@ const ALLOWED_TRANSITIONS: Readonly<Record<TaskRunStatus, ReadonlySet<TaskRunSta
 	budget_exceeded: new Set(),
 };
 
-const VALID_END_REASONS_BY_STATUS: Readonly<Record<Exclude<TaskRunStatus, "running" | "waiting_for_approval">, ReadonlySet<TaskRunEndReason>>> = {
+const VALID_END_REASONS_BY_STATUS: Readonly<
+	Record<Exclude<TaskRunStatus, "running" | "waiting_for_approval">, ReadonlySet<TaskRunEndReason>>
+> = {
 	completed: new Set<TaskRunEndReason>(["all_done", "no_todo", "asked_user"]),
 	partially_completed: new Set<TaskRunEndReason>([
 		"incomplete_todo",
@@ -195,9 +197,7 @@ export function evaluateRunCompletionOutcome(options: {
 	const hasUnverifiedCode = scopedTodos.some(
 		(t) => t.status === "completed" && t.verify === "code" && t.verified !== true,
 	);
-	const hasModelCancelled = scopedTodos.some(
-		(t) => t.status === "cancelled" && t.cancelled_by !== "system",
-	);
+	const hasModelCancelled = scopedTodos.some((t) => t.status === "cancelled" && t.cancelled_by !== "system");
 
 	if (options.requestHumanInputCalled && (hasOpen || hasUnverifiedHuman || hasUnverifiedCode)) {
 		return { status: "partially_completed", endReason: "awaiting_user_reply" };
@@ -403,7 +403,10 @@ export class TaskRunManager {
 	 * Enter approval gate (`running -> waiting_for_approval`) and PAUSE `max_duration` active timer!
 	 * In headless mode (`hasUI === false`), immediately fails closed to `partially_completed` (`headless_approval_denied`).
 	 */
-	enterApprovalWait(runId: string, options: { hasUI?: boolean; now?: Date; checkpointJson?: string } = {}): TaskRunRecord {
+	enterApprovalWait(
+		runId: string,
+		options: { hasUI?: boolean; now?: Date; checkpointJson?: string } = {},
+	): TaskRunRecord {
 		const now = options.now ?? new Date();
 		if (options.hasUI === false) {
 			return this.transition(runId, "partially_completed", {
@@ -502,7 +505,8 @@ export class TaskRunManager {
 		}
 
 		if (isTerminalTaskRunStatus(nextStatus)) {
-			const allowedSet = VALID_END_REASONS_BY_STATUS[nextStatus as Exclude<TaskRunStatus, "running" | "waiting_for_approval">];
+			const allowedSet =
+				VALID_END_REASONS_BY_STATUS[nextStatus as Exclude<TaskRunStatus, "running" | "waiting_for_approval">];
 			if (!resolvedEndReason || !allowedSet.has(resolvedEndReason)) {
 				throw new TaskRunTransitionError(
 					`终态 ${nextStatus} 的 endReason="${String(resolvedEndReason)}" 不符合标准字典（允许值：${[...allowedSet].join(" | ")}）。`,
@@ -761,9 +765,7 @@ export function attachTaskRunModule(pi: ExtensionAPI, options: AttachTaskRunOpti
 				? options.estimateTurnCostCny(assistant)
 				: {
 						tokens:
-							(assistant.usage?.input ?? 0) +
-							(assistant.usage?.output ?? 0) +
-							(assistant.usage?.cacheRead ?? 0),
+							(assistant.usage?.input ?? 0) + (assistant.usage?.output ?? 0) + (assistant.usage?.cacheRead ?? 0),
 						costCny: assistant.usage?.cost?.total ?? 0,
 					};
 			const updated = manager.recordBudgetDelta(active.runId, {

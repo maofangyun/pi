@@ -6,16 +6,28 @@ import { Type } from "typebox";
 import { AssistantError } from "../errors.ts";
 import type { StateDatabase } from "../runtime/state-db.ts";
 import type { ProfileMerger } from "./profile-merger.ts";
-import { isProfileSlotKey, normalizeProfileComparisonText, PROFILE_SLOT_KEYS, type ProfileItem, type ProfileStore } from "./profile-store.ts";
+import {
+	isProfileSlotKey,
+	normalizeProfileComparisonText,
+	PROFILE_SLOT_KEYS,
+	type ProfileItem,
+	type ProfileStore,
+} from "./profile-store.ts";
 
 const ProfileRevokeParams = Type.Object({
 	slot_key: Type.Optional(
-		Type.Union(PROFILE_SLOT_KEYS.map((k) => Type.Literal(k)), {
-			description: "可选限定画像槽位（identity_role | domain_tools | output_preference | hard_constraints | active_goals | unclassified_facts）",
-		}),
+		Type.Union(
+			PROFILE_SLOT_KEYS.map((k) => Type.Literal(k)),
+			{
+				description:
+					"可选限定画像槽位（identity_role | domain_tools | output_preference | hard_constraints | active_goals | unclassified_facts）",
+			},
+		),
 	),
 	item_id: Type.Optional(Type.String({ description: "已知精确条目 ID（如 pref-01J...），精准命中时直接删除" })),
-	keyword: Type.Optional(Type.String({ description: "用户要求撤回的偏好关键词（模糊命中多条时返回候选供用户确认，绝不批量误删）" })),
+	keyword: Type.Optional(
+		Type.String({ description: "用户要求撤回的偏好关键词（模糊命中多条时返回候选供用户确认，绝不批量误删）" }),
+	),
 	reason: Type.String({ description: "用户撤回该偏好的简短原因说明" }),
 });
 
@@ -69,7 +81,12 @@ export function attachProfileRevokeTool(pi: ExtensionAPI, options: AttachProfile
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!options.stateDb.isMemoryEnabled()) {
 				return {
-					content: [{ type: "text", text: "记忆功能已关闭（/memory off）；如需手动管理已有画像请执行 /memory list 或 /memory delete。" }],
+					content: [
+						{
+							type: "text",
+							text: "记忆功能已关闭（/memory off）；如需手动管理已有画像请执行 /memory list 或 /memory delete。",
+						},
+					],
 					details: { disabled: true },
 				};
 			}
@@ -133,10 +150,7 @@ export function attachProfileRevokeTool(pi: ExtensionAPI, options: AttachProfile
 				}
 			}
 
-			const deletedRes = await options.profileMerger.deleteItemWithSuppression(
-				target.item_id,
-				"user_revoked",
-			);
+			const deletedRes = await options.profileMerger.deleteItemWithSuppression(target.item_id, "user_revoked");
 
 			return {
 				content: [

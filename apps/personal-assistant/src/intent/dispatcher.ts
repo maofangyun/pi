@@ -47,10 +47,13 @@ export class SyncDispatchContext {
 				await Promise.race([
 					Promise.allSettled(this.tasks),
 					new Promise<void>((resolvePromise) => {
-						timer = setTimeout(() => {
-							timedOut = true;
-							resolvePromise();
-						}, Math.max(10, timeoutMs));
+						timer = setTimeout(
+							() => {
+								timedOut = true;
+								resolvePromise();
+							},
+							Math.max(10, timeoutMs),
+						);
 					}),
 				]);
 			} finally {

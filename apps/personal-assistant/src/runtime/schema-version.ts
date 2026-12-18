@@ -46,7 +46,13 @@ export const DEFAULT_EMBEDDING_DIM = 1024;
 
 export type SchemaCheckResult =
 	| { kind: "current"; status: "current"; version: number }
-	| { kind: "needs_migration"; status: "needs_migration"; foundVersion: number; expectedVersion: number; message: string };
+	| {
+			kind: "needs_migration";
+			status: "needs_migration";
+			foundVersion: number;
+			expectedVersion: number;
+			message: string;
+	  };
 
 export class SchemaVersionError extends AssistantError {
 	readonly entity: SchemaEntityKind;
@@ -136,7 +142,11 @@ export function checkIndexSignatureCompatibility(
 	) {
 		changedFields.push(`embedding_dim (${stored.embeddingDim} -> ${current.embeddingDim})`);
 	}
-	if (current.rerankModel !== undefined && stored.rerankModel !== undefined && stored.rerankModel !== current.rerankModel) {
+	if (
+		current.rerankModel !== undefined &&
+		stored.rerankModel !== undefined &&
+		stored.rerankModel !== current.rerankModel
+	) {
 		changedFields.push(`rerank_model (${stored.rerankModel} -> ${current.rerankModel})`);
 	}
 	if (stored.tokenizerVersion !== current.tokenizerVersion) {

@@ -241,11 +241,11 @@ function formatSessionMessageForDistill(entry: SessionEntry, untrustedUserIds: R
 export function buildM2DistillerSystemPrompt(): string {
 	return [
 		"你是 M2 情景与项目记忆蒸馏器。阅读 `<readonly_background>`（仅作上下文参考，勿重复建卡）与 `<delta_turns>`（本次新增对话），结合 `<similar_active_cards>`（Top-3 相似活跃卡片），输出严格 JSON 决策：",
-		"- `op`: `\"ADD\"` | `\"UPDATE\"` | `\"SUPERSEDE\"` | `\"NOOP\"`",
-		"- 若对话仅为闲聊、零实质结论或已在背景中覆盖，返回 `{\"op\":\"NOOP\"}`。",
-		"- 若是既有活跃卡片的增量进展或待办闭环，使用 `\"UPDATE\"`（`target_id` 填该卡片 `rootId`；已完成的 `open_loops` 显式传 `[]` 清空，未变更字段省略）。",
-		"- 若彻底推翻并替代既有卡片方案（如从 CSV 全面迁移到 Parquet），使用 `\"SUPERSEDE\"`（`target_id` 填旧卡片 `rootId`，同时给出完整新卡 `topic`/`summary`/`decisions`/`open_loops`/`entities`/`artifacts`）。",
-		"- 全新独立主题使用 `\"ADD\"`（`topic` <= 20 字，`summary` 1-2 句话精炼结论与关键路径）。",
+		'- `op`: `"ADD"` | `"UPDATE"` | `"SUPERSEDE"` | `"NOOP"`',
+		'- 若对话仅为闲聊、零实质结论或已在背景中覆盖，返回 `{"op":"NOOP"}`。',
+		'- 若是既有活跃卡片的增量进展或待办闭环，使用 `"UPDATE"`（`target_id` 填该卡片 `rootId`；已完成的 `open_loops` 显式传 `[]` 清空，未变更字段省略）。',
+		'- 若彻底推翻并替代既有卡片方案（如从 CSV 全面迁移到 Parquet），使用 `"SUPERSEDE"`（`target_id` 填旧卡片 `rootId`，同时给出完整新卡 `topic`/`summary`/`decisions`/`open_loops`/`entities`/`artifacts`）。',
+		'- 全新独立主题使用 `"ADD"`（`topic` <= 20 字，`summary` 1-2 句话精炼结论与关键路径）。',
 	].join("\n");
 }
 
@@ -335,7 +335,10 @@ export class MemoryDistillCoordinator {
 	 * Millisecond-fast enqueue of pending M1 (`profile_extract`) and M2 (`episode_distill`) jobs for a session branch.
 	 * Safe to call on `session_shutdown` (all reasons), `session_before_compact` / C2 boundary, `/sessions archive`, and `/memory flush`.
 	 */
-	enqueueSessionBranchSlices(sessionId: string, branchEntries: readonly SessionEntry[]): {
+	enqueueSessionBranchSlices(
+		sessionId: string,
+		branchEntries: readonly SessionEntry[],
+	): {
 		m1JobsEnqueued: number;
 		m2JobsEnqueued: number;
 	} {
@@ -393,12 +396,14 @@ export class MemoryDistillCoordinator {
 	 * - Skips sessions currently leased by live instances (including current session) AND archived sessions
 	 * - For historical sessions idle `> idleThresholdMs` (default 30m) with undistilled tail entries, enqueues M1 + M2 jobs!
 	 */
-	scanMissedSessionsOnStartup(options: {
-		currentSessionId?: string;
-		idleThresholdMs?: number;
-		nowMs?: number;
-		isAlive?: ProcessLivenessChecker;
-	} = {}): { scannedSessions: number; enqueuedM1: number; enqueuedM2: number } {
+	scanMissedSessionsOnStartup(
+		options: {
+			currentSessionId?: string;
+			idleThresholdMs?: number;
+			nowMs?: number;
+			isAlive?: ProcessLivenessChecker;
+		} = {},
+	): { scannedSessions: number; enqueuedM1: number; enqueuedM2: number } {
 		if (!this.stateDb.isMemoryEnabled() || !existsSync(this.sessionsDir)) {
 			return { scannedSessions: 0, enqueuedM1: 0, enqueuedM2: 0 };
 		}
@@ -515,8 +520,7 @@ export class MemoryDistillCoordinator {
 					this.stateDb.completeDistillJob(job.jobId, nowIso);
 					processedDone += 1;
 				} catch (error) {
-					const isRateLimit =
-						error instanceof AssistantError && error.code === "MODEL_RATE_LIMIT";
+					const isRateLimit = error instanceof AssistantError && error.code === "MODEL_RATE_LIMIT";
 					const errMsg = error instanceof Error ? error.message : String(error);
 
 					if (isRateLimit) {
@@ -526,17 +530,10 @@ export class MemoryDistillCoordinator {
 								: typeof error.details?.retryAfterMs === "number"
 									? error.details.retryAfterMs
 									: 2000;
-						const def = this.stateDb.deferDistillJobForRateLimitOrYield(
-							job.jobId,
-							backoffMs,
-							errMsg,
-							nowMs,
-						);
+						const def = this.stateDb.deferDistillJobForRateLimitOrYield(job.jobId, backoffMs, errMsg, nowMs);
 						deferredRateLimitOrYield += 1;
 						if (def.throttledOverWindow) {
-							this.onProlongedThrottleAlert?.(
-								"后台记忆蒸馏连续触发 429 限流已超过 30 分钟，已暂停消费并告警。",
-							);
+							this.onProlongedThrottleAlert?.("后台记忆蒸馏连续触发 429 限流已超过 30 分钟，已暂停消费并告警。");
 						}
 						break;
 					}
@@ -581,8 +578,7 @@ export class MemoryDistillCoordinator {
 		const m2Wm = this.stateDb.getWatermark(job.sessionId, "m2_episode");
 		const reviewedSet = new Set<string>(m2Wm?.reviewedEntries ?? []);
 		const slices = planM2DistillSlices(branch, reviewedSet);
-		const targetSlice =
-			slices.find((s) => s.endEntryId === job.endEntryId) ?? slices[0];
+		const targetSlice = slices.find((s) => s.endEntryId === job.endEntryId) ?? slices[0];
 
 		if (!targetSlice) {
 			// Already covered by monotonic watermark!
@@ -686,7 +682,11 @@ export class MemoryDistillCoordinator {
 				const appended = this.eventStore.appendEvent(eventToAppend, now);
 				await this.memoryIndexDb.applyEventAndEmbed(appended.event);
 				if (this.enableGitCommit) {
-					commitKnowledgePaths(this.knowledgeDir, [appended.filePath], `chore(memory): distill M2 ${eventToAppend.op} ${eventToAppend.id}`);
+					commitKnowledgePaths(
+						this.knowledgeDir,
+						[appended.filePath],
+						`chore(memory): distill M2 ${eventToAppend.op} ${eventToAppend.id}`,
+					);
 				}
 			}
 		}
@@ -714,7 +714,10 @@ function findSessionFile(sessionsDir: string, sessionId: string): string | undef
 	return undefined;
 }
 
-export function loadLatestBranchFromSessionFile(filePath: string): { sessionId: string; branchEntries: SessionEntry[] } {
+export function loadLatestBranchFromSessionFile(filePath: string): {
+	sessionId: string;
+	branchEntries: SessionEntry[];
+} {
 	try {
 		const raw = parseSessionEntries(readFileSync(filePath, "utf8"));
 		let sessionId = basename(filePath, ".jsonl");

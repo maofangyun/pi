@@ -130,7 +130,10 @@ function resolveBundledScript(scriptFileName: string): string {
  * 3. Strict `TextDecoder('gb18030', { fatal: true })` (covers GBK / GB2312)
  * 4. Binary control-byte check (`\0` NUL byte) -> throws `AssistantError("ENCODING_ERROR")`.
  */
-export function decodeTextBufferDeterministic(buf: Buffer, fileLabel = "<buffer>"): {
+export function decodeTextBufferDeterministic(
+	buf: Buffer,
+	fileLabel = "<buffer>",
+): {
 	text: string;
 	encoding: "utf-8-bom" | "utf-16le" | "utf-16be" | "utf-8" | "gb18030";
 } {
@@ -148,7 +151,9 @@ export function decodeTextBufferDeterministic(buf: Buffer, fileLabel = "<buffer>
 			const text = new TextDecoder("utf-8", { fatal: true }).decode(slice);
 			return { text, encoding: "utf-8-bom" };
 		} catch (error) {
-			throw new AssistantError("ENCODING_ERROR", `UTF-8 BOM 文件包含非法字节序列（${fileLabel}）。`, { cause: error });
+			throw new AssistantError("ENCODING_ERROR", `UTF-8 BOM 文件包含非法字节序列（${fileLabel}）。`, {
+				cause: error,
+			});
 		}
 	}
 
@@ -576,9 +581,7 @@ async function parsePdfWithGradingAndOcr(params: {
 	for (const p of pages) {
 		const combinedPageText = [p.text ?? "", ...(p.tables_markdown ?? [])].join("\n").trim();
 		const effectiveChars =
-			typeof p.effective_chars === "number"
-				? p.effective_chars
-				: combinedPageText.replace(/\s+/g, "").length;
+			typeof p.effective_chars === "number" ? p.effective_chars : combinedPageText.replace(/\s+/g, "").length;
 		if (effectiveChars < PDF_SCAN_CHAR_THRESHOLD || p.needs_visual_ocr === true) {
 			initialScannedPages.push(p.page);
 		}

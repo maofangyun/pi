@@ -17,10 +17,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { formatDoctorReport, runDoctorChecks } from "../src/commands/doctor.ts";
-import { SharedOllamaClient } from "../src/runtime/ollama-client.ts";
 import { attachPromoteSkillCommand, buildPromoteSkillDraft } from "../src/commands/promote-skill.ts";
 import { loadAssistantConfig } from "../src/config.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
+import { SharedOllamaClient } from "../src/runtime/ollama-client.ts";
 import {
 	attachResilienceModule,
 	computeExponentialBackoffMs,

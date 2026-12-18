@@ -364,7 +364,11 @@ export function attachTraceModule(
 			turnActivatedArtifacts.push(artifact);
 		}
 
-		if (event.toolName === "search_knowledge" || event.toolName === "search_memory" || event.toolName === "memory_search") {
+		if (
+			event.toolName === "search_knowledge" ||
+			event.toolName === "search_memory" ||
+			event.toolName === "memory_search"
+		) {
 			const query = typeof event.input.query === "string" ? event.input.query : "";
 			const details =
 				typeof event.details === "object" && event.details !== null

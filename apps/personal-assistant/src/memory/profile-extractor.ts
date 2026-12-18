@@ -149,12 +149,14 @@ export function collectUnreviewedM1TurnsFromBranch(
 
 	for (const entry of branchEntries) {
 		if (entry.type === "custom" && entry.customType === TURN_META_CUSTOM_TYPE) {
-			const data = entry.data as {
-				userEntryId?: string;
-				assistantEntryId?: string;
-				hasExternalSource?: boolean;
-				untrustedExternalInput?: boolean;
-			} | undefined;
+			const data = entry.data as
+				| {
+						userEntryId?: string;
+						assistantEntryId?: string;
+						hasExternalSource?: boolean;
+						untrustedExternalInput?: boolean;
+				  }
+				| undefined;
 			if (data?.userEntryId) {
 				turnMetaByUser.set(data.userEntryId, data);
 			}
@@ -185,9 +187,7 @@ export function collectUnreviewedM1TurnsFromBranch(
 				result.push({
 					userEntryId: entry.id,
 					userText,
-					...(lastAssistantText && !lastAssistantHadExternal
-						? { previousAssistantText: lastAssistantText }
-						: {}),
+					...(lastAssistantText && !lastAssistantHadExternal ? { previousAssistantText: lastAssistantText } : {}),
 					previousAssistantHadExternalSource: lastAssistantHadExternal,
 					untrustedExternalInput: false,
 				});
@@ -237,7 +237,9 @@ export function chunkM1TurnsIntoBatches(
 
 	for (const t of turns) {
 		const turnTokens =
-			estimateTextTokens(t.userText) + (t.previousAssistantText ? estimateTextTokens(t.previousAssistantText) : 0) + 24;
+			estimateTextTokens(t.userText) +
+			(t.previousAssistantText ? estimateTextTokens(t.previousAssistantText) : 0) +
+			24;
 		if (current.length > 0 && currentTokens + turnTokens > maxBatchTokens) {
 			batches.push(current);
 			current = [];
@@ -277,11 +279,11 @@ export function validateAndFilterExtractedSignals(
 
 		// Match quote against the declared turn or any turn in the batch
 		const matchedTurn = raw.turn_entry_id
-			? batchTurns.find(
+			? (batchTurns.find(
 					(t) =>
 						t.userEntryId === raw.turn_entry_id &&
 						verifyEvidenceQuoteMatchesUtterance(raw.evidence_quote, t.userText),
-				) ?? batchTurns.find((t) => verifyEvidenceQuoteMatchesUtterance(raw.evidence_quote, t.userText))
+				) ?? batchTurns.find((t) => verifyEvidenceQuoteMatchesUtterance(raw.evidence_quote, t.userText)))
 			: batchTurns.find((t) => verifyEvidenceQuoteMatchesUtterance(raw.evidence_quote, t.userText));
 
 		if (!matchedTurn) {
@@ -305,11 +307,7 @@ export function validateAndFilterExtractedSignals(
 			raw.has_explicit_persistence_or_scope !== false;
 
 		const inferenceLevel: ProfileInferenceLevel =
-			raw.relies_on_assistant_proposal === true
-				? "inferred"
-				: satisfiesTripleExplicit
-					? "explicit"
-					: "inferred";
+			raw.relies_on_assistant_proposal === true ? "inferred" : satisfiesTripleExplicit ? "explicit" : "inferred";
 
 		verified.push({
 			action: raw.action,
@@ -330,14 +328,14 @@ export function validateAndFilterExtractedSignals(
 /** Build the system prompt for Cloud DeepSeek non-thinking M1 Stateless Extractor. */
 export function buildM1ExtractorSystemPrompt(): string {
 	return [
-		"你是 M1 核心用户画像无状态抽取器。从给定的用户对话轮次中提取关于用户本人的长期偏好、约束、背景或阶段目标，输出 JSON `{ \"signals\": [...] }`。",
+		'你是 M1 核心用户画像无状态抽取器。从给定的用户对话轮次中提取关于用户本人的长期偏好、约束、背景或阶段目标，输出 JSON `{ "signals": [...] }`。',
 		"硬性规则：",
-		"1. 默认 NOOP 优先；无明确长期价值直接返回 `{ \"signals\": [] }`。",
+		'1. 默认 NOOP 优先；无明确长期价值直接返回 `{ "signals": [] }`。',
 		"2. 字段顺序：`evidence_quote` 必须放在第一字段，且必须逐字摘自 `<user>` 原文（严禁从 `<prev_assistant_context>` 或想象中摘录）。",
 		"3. attribution 仅在陈述用户本人事实时填 `user_self_fact`；假设/角色扮演（`hypothetical_or_roleplay`）、第三方资料（`third_party_or_material`）、单次临时任务（`ephemeral_task`）一律跳过。",
 		"4. 槽位 slot_key 取值：`identity_role` | `domain_tools` | `output_preference` | `hard_constraints` | `active_goals` | `unclassified_facts`。`content` <= 80 Tokens，`scope` <= 30 Tokens。",
 		"5. 显隐式三重铁律：仅当用户原话同时具备①显式持久/规范触发词（如“以后都/统一用/永远禁止/我是...”）、②零跳直白表达、③明确范围或持久性，且不依赖上一轮助手提议时，`inference_level` 才填 `explicit`（并将三项布尔标记置 true）；凡依赖助手提议确认（`relies_on_assistant_proposal: true`）或带推测色彩（如“感觉 X 挺爽”）一律填 `inferred`。",
-		"6. 若用户宣布某阶段目标已结束（如“面试结束了”），输出 `action: \"CLOSURE_EVENT\"`；若用户要求删除之前记住的偏好，输出 `action: \"REVOKE_INTENT\"`。",
+		'6. 若用户宣布某阶段目标已结束（如“面试结束了”），输出 `action: "CLOSURE_EVENT"`；若用户要求删除之前记住的偏好，输出 `action: "REVOKE_INTENT"`。',
 	].join("\n");
 }
 
@@ -393,7 +391,10 @@ function extractCleanUserText(content: unknown): string {
 		raw = content;
 	} else if (Array.isArray(content)) {
 		raw = content
-			.filter((b): b is { type: "text"; text: string } => typeof b === "object" && b !== null && (b as { type?: string }).type === "text")
+			.filter(
+				(b): b is { type: "text"; text: string } =>
+					typeof b === "object" && b !== null && (b as { type?: string }).type === "text",
+			)
 			.map((b) => b.text)
 			.join("\n");
 	}

@@ -300,7 +300,9 @@ export class ProfileStore {
 		slotKey: ProfileSlotKey,
 		items: readonly ProfileItem[],
 		expectedDiskSha256?: string,
-	): { written: true; filePath: string; newSha256: string } | { written: false; reason: "sha256_conflict" | "slot_corrupted" } {
+	):
+		| { written: true; filePath: string; newSha256: string }
+		| { written: false; reason: "sha256_conflict" | "slot_corrupted" } {
 		if (this.corruptedSlots.has(slotKey)) {
 			return { written: false, reason: "slot_corrupted" };
 		}
@@ -413,12 +415,10 @@ export class ProfileStore {
 	// Cold Archive (`archive/YYYY.yaml`)
 	// -------------------------------------------------------------------------
 
-	appendArchive(input: {
-		item: ProfileItem;
-		reason: ProfileArchiveReason;
-		mutationId?: string;
-		now?: Date;
-	}): { archiveId: string; archiveFilePath: string } {
+	appendArchive(input: { item: ProfileItem; reason: ProfileArchiveReason; mutationId?: string; now?: Date }): {
+		archiveId: string;
+		archiveFilePath: string;
+	} {
 		const now = input.now ?? new Date();
 		const year = now.getFullYear();
 		const filePath = this.getArchiveFilePath(year);
@@ -523,7 +523,9 @@ export class ProfileStore {
 			active_goals: 5,
 			unclassified_facts: 6,
 		};
-		allItems.sort((a, b) => slotPriority[a.slot_key] - slotPriority[b.slot_key] || a.item_id.localeCompare(b.item_id));
+		allItems.sort(
+			(a, b) => slotPriority[a.slot_key] - slotPriority[b.slot_key] || a.item_id.localeCompare(b.item_id),
+		);
 
 		const lines: string[] = [];
 		let usedTokens = 0;
@@ -577,9 +579,13 @@ export class ProfileStore {
 			return [];
 		}
 		if (typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new AssistantError("CONFIG_INVALID", `画像文件顶层必须为包含 schema_version / slot_key / items 的 YAML 对象（${filePath}）。`, {
-				details: { filePath, slotKey: expectedSlot },
-			});
+			throw new AssistantError(
+				"CONFIG_INVALID",
+				`画像文件顶层必须为包含 schema_version / slot_key / items 的 YAML 对象（${filePath}）。`,
+				{
+					details: { filePath, slotKey: expectedSlot },
+				},
+			);
 		}
 
 		const rec = parsed as Record<string, unknown>;
@@ -624,7 +630,10 @@ export class ProfileStore {
 				locked: Boolean(it.locked),
 				evidence_quotes: Array.isArray(it.evidence_quotes)
 					? it.evidence_quotes
-							.filter((q): q is Record<string, unknown> => typeof q === "object" && q !== null && typeof (q as { quote?: unknown }).quote === "string")
+							.filter(
+								(q): q is Record<string, unknown> =>
+									typeof q === "object" && q !== null && typeof (q as { quote?: unknown }).quote === "string",
+							)
 							.map((q) => ({
 								quote: String(q.quote),
 								session_id: typeof q.session_id === "string" ? q.session_id : null,
@@ -673,8 +682,7 @@ export class ProfileStore {
 					slot_key: x.slot_key,
 					content: x.content,
 					suppressed_at: typeof x.suppressed_at === "string" ? x.suppressed_at : new Date().toISOString(),
-					reason:
-						x.reason === "user_undone" || x.reason === "user_revoked" ? x.reason : "user_deleted",
+					reason: x.reason === "user_undone" || x.reason === "user_revoked" ? x.reason : "user_deleted",
 				}));
 			this.suppressedMtimeMs = mtime;
 		} catch {

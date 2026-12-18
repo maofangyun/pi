@@ -76,10 +76,13 @@ const TodoItemInputSchema = Type.Object({
 	criteria: Type.Optional(Type.String({ description: "可选交付验收标准描述" })),
 	verify: Type.Optional(
 		Type.Union([Type.Literal("code"), Type.Literal("human")], {
-			description: "code=通过 verify_cmd 确定性命令核验（模型不可自置 true）；human=需用户在下一轮新消息确认后方可置 true",
+			description:
+				"code=通过 verify_cmd 确定性命令核验（模型不可自置 true）；human=需用户在下一轮新消息确认后方可置 true",
 		}),
 	),
-	verify_cmd: Type.Optional(Type.String({ description: "verify='code' 时在标为 completed 时由 Harness 当场同步执行的验证命令" })),
+	verify_cmd: Type.Optional(
+		Type.String({ description: "verify='code' 时在标为 completed 时由 Harness 当场同步执行的验证命令" }),
+	),
 	verified: Type.Optional(Type.Boolean({ description: "仅 verify='human' 且收到用户新一轮确认回复后允许置为 true" })),
 	cancel_reason: Type.Optional(Type.String({ description: "status='cancelled' 时必填的取消原因" })),
 });
@@ -88,7 +91,9 @@ const TodoToolParams = Type.Object({
 	action: Type.Union([Type.Literal("rewrite"), Type.Literal("update_status")], {
 		description: "rewrite 重建或开启新 taskId 清单；update_status 更新单条状态或提交 human 验证确认",
 	}),
-	taskId: Type.Optional(Type.String({ description: "任务链唯一 ID；开启全新任务时传入新 taskId 会自动将旧未完成项置为 superseded" })),
+	taskId: Type.Optional(
+		Type.String({ description: "任务链唯一 ID；开启全新任务时传入新 taskId 会自动将旧未完成项置为 superseded" }),
+	),
 	items: Type.Optional(Type.Array(TodoItemInputSchema, { description: "action=rewrite 时的完整步骤列表" })),
 	id: Type.Optional(Type.String({ description: "action=update_status 时的目标步骤 ID" })),
 	status: Type.Optional(
@@ -220,7 +225,12 @@ export class TodoStore {
 						)
 						.map((x) => ({
 							...x,
-							taskId: typeof x.taskId === "string" && x.taskId ? x.taskId : (typeof data.taskId === "string" ? data.taskId : "task-default"),
+							taskId:
+								typeof x.taskId === "string" && x.taskId
+									? x.taskId
+									: typeof data.taskId === "string"
+										? data.taskId
+										: "task-default",
 						}));
 					latestTaskId =
 						typeof data.taskId === "string" && data.taskId

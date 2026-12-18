@@ -68,11 +68,13 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 	},
 	OLLAMA_UNAVAILABLE: {
 		retryable: true,
-		recoveryHint: "确认本机 Ollama 服务已启动（127.0.0.1:11434）且已拉取 qwen3-4b 与 bge-m3 模型，可运行 /doctor 检查。",
+		recoveryHint:
+			"确认本机 Ollama 服务已启动（127.0.0.1:11434）且已拉取 qwen3-4b 与 bge-m3 模型，可运行 /doctor 检查。",
 	},
 	INTENT_DEGRADED: {
 		retryable: true,
-		recoveryHint: "前置意图路由超时或降级，本轮已回退保守安全策略，可运行 /intent stats 或 /doctor 排查本地 Ollama 延迟。",
+		recoveryHint:
+			"前置意图路由超时或降级，本轮已回退保守安全策略，可运行 /intent stats 或 /doctor 排查本地 Ollama 延迟。",
 	},
 	BUDGET_EXHAUSTED: {
 		retryable: false,
@@ -108,7 +110,8 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 	},
 	PATH_OUT_OF_BOUNDS: {
 		retryable: false,
-		recoveryHint: "目标路径超出允许的读写边界或命中 Deny-list，请仅在受控 cwd、knowledge/notes/ 或 experience/ 内操作。",
+		recoveryHint:
+			"目标路径超出允许的读写边界或命中 Deny-list，请仅在受控 cwd、knowledge/notes/ 或 experience/ 内操作。",
 	},
 	ENCODING_ERROR: {
 		retryable: false,
@@ -132,7 +135,8 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 	},
 	OCR_PAGE_LIMIT_EXCEEDED: {
 		retryable: false,
-		recoveryHint: "单次自动云端 OCR 扫描页数超过上限（默认 10 页），请使用 /reindex <path> --pages <range> 显式放行。",
+		recoveryHint:
+			"单次自动云端 OCR 扫描页数超过上限（默认 10 页），请使用 /reindex <path> --pages <range> 显式放行。",
 	},
 	GIT_ERROR: {
 		retryable: true,
@@ -267,9 +271,7 @@ export function normalizeToAssistantError(
 				details: httpStatus ? { httpStatus } : undefined,
 			});
 		}
-		if (
-			/context length|maximum context|context_length_exceeded|prompt is too long|context overflow/i.test(msg)
-		) {
+		if (/context length|maximum context|context_length_exceeded|prompt is too long|context overflow/i.test(msg)) {
 			return new AssistantError("CONTEXT_OVERFLOW", msg, { cause: error });
 		}
 		if (

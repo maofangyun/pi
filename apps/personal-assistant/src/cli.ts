@@ -18,12 +18,7 @@ import {
 	parseRunSubcommandArgs,
 } from "./cli-args.ts";
 import { formatDoctorReport, runDoctorChecks } from "./commands/doctor.ts";
-import {
-	type AssistantConfig,
-	AssistantConfigError,
-	loadAssistantConfig,
-	loadAssistantConfigSafe,
-} from "./config.ts";
+import { type AssistantConfig, AssistantConfigError, loadAssistantConfig, loadAssistantConfigSafe } from "./config.ts";
 import { type AssistantRuntime, createPersonalAssistantExtension } from "./extension.ts";
 import type { TaskRunStatus } from "./runtime/task-run.ts";
 import { initWorkspace, resolveWorkspacePaths, type WorkspacePaths } from "./workspace.ts";

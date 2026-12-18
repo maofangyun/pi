@@ -164,7 +164,9 @@ export function createWindowsDpapiCipher(): CredentialCipher {
 	return {
 		encrypt(plaintext: string): string {
 			if (process.platform !== "win32") {
-				throw new CredentialStoreError("当前非 Windows 环境，无法调用 Windows DPAPI；测试环境请注入自定义 cipher。");
+				throw new CredentialStoreError(
+					"当前非 Windows 环境，无法调用 Windows DPAPI；测试环境请注入自定义 cipher。",
+				);
 			}
 			const inputBase64 = Buffer.from(plaintext, "utf8").toString("base64");
 			const script = [
@@ -198,7 +200,9 @@ export function createWindowsDpapiCipher(): CredentialCipher {
 		},
 		decrypt(ciphertext: string): string {
 			if (process.platform !== "win32") {
-				throw new CredentialStoreError("当前非 Windows 环境，无法调用 Windows DPAPI；测试环境请注入自定义 cipher。");
+				throw new CredentialStoreError(
+					"当前非 Windows 环境，无法调用 Windows DPAPI；测试环境请注入自定义 cipher。",
+				);
 			}
 			const script = [
 				"$ErrorActionPreference = 'Stop'",
@@ -294,7 +298,11 @@ export class CredentialStore {
 			mtimeMs = statSync(this.filePath).mtimeMs;
 			rawContent = readFileSync(this.filePath, "utf8").trim();
 		} catch (error) {
-			const err = new CredentialStoreError(`读取凭证文件失败（${this.filePath}）：${String(error)}`, undefined, error);
+			const err = new CredentialStoreError(
+				`读取凭证文件失败（${this.filePath}）：${String(error)}`,
+				undefined,
+				error,
+			);
 			this.lastDecryptError = err;
 			if (strict) throw err;
 			return { loaded: [], failed: [{ ref: "<credentials.dat>", error: err.message }] };
@@ -478,7 +486,9 @@ export class CredentialStore {
 	}
 
 	/** Build dynamic `pi` `ModelRuntimeAuthOverrides`-compatible API key resolver (never writes plaintext auth.json). */
-	createProviderApiKeyResolver(providerToCredentialRef: Readonly<Record<string, string>>): (provider: string) => string | undefined {
+	createProviderApiKeyResolver(
+		providerToCredentialRef: Readonly<Record<string, string>>,
+	): (provider: string) => string | undefined {
 		return (provider: string) => {
 			const ref = providerToCredentialRef[provider];
 			if (!ref) return undefined;

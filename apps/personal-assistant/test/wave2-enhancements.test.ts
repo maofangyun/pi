@@ -8,7 +8,6 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	executeHeadlessWithRunner,
@@ -573,8 +572,14 @@ describe("Wave 2 M3: Multi-format docs, /setup resume, citation verifier, outbou
 		writeFileSync(join(paths.rawDocsDir, "q1.pdf"), "%PDF-1.4 dummy", "utf8");
 
 		const srcStore = new SourceIndexStore();
-		srcStore.record({ kind: "note", key: "knowledge/notes/design.md", op: "read", headings: ["核心指标"] }, paths.root);
-		srcStore.record({ kind: "raw_doc", key: "evidence/raw_docs/q1.pdf", op: "search", pages: [2, 3], totalPages: 10 }, paths.root);
+		srcStore.record(
+			{ kind: "note", key: "knowledge/notes/design.md", op: "read", headings: ["核心指标"] },
+			paths.root,
+		);
+		srcStore.record(
+			{ kind: "raw_doc", key: "evidence/raw_docs/q1.pdf", op: "search", pages: [2, 3], totalPages: 10 },
+			paths.root,
+		);
 
 		const validAnswer =
 			"核心指标命中率不低于 92% [来源: notes/design.md#核心指标]，详见季度报告 [来源: raw_docs/q1.pdf#p2-3]。";

@@ -247,7 +247,12 @@ export type WriteBoundaryDecision =
 	| { kind: "deny"; code: "PATH_OUT_OF_BOUNDS" | "SECURITY_BLOCKED"; normalizedPath: string; reason: string };
 
 export type ReadBoundaryDecision =
-	| { kind: "allow"; zone: "cwd" | "notes" | "experience" | "raw_docs" | "artifacts" | "skills" | "prompts" | "memory_readonly"; normalizedPath: string; triggersExternalSource: boolean }
+	| {
+			kind: "allow";
+			zone: "cwd" | "notes" | "experience" | "raw_docs" | "artifacts" | "skills" | "prompts" | "memory_readonly";
+			normalizedPath: string;
+			triggersExternalSource: boolean;
+	  }
 	| { kind: "deny"; code: "PATH_OUT_OF_BOUNDS" | "SECURITY_BLOCKED"; normalizedPath: string; reason: string };
 
 /**
@@ -270,7 +275,8 @@ export function evaluateWriteBoundary(targetPath: string, context: BoundaryConte
 			kind: "deny",
 			code: "SECURITY_BLOCKED",
 			normalizedPath: normTarget,
-			reason: "硬性 Deny-list：禁止模型工具直接写入仓库钩子/配置 (.git/hooks, .git/config)、.pi/、.vscode/ 敏感配置或 .env* 环境变量文件。",
+			reason:
+				"硬性 Deny-list：禁止模型工具直接写入仓库钩子/配置 (.git/hooks, .git/config)、.pi/、.vscode/ 敏感配置或 .env* 环境变量文件。",
 		};
 	}
 	if (isSubpathOrEqual(normTarget, sys.assistantAppData)) {
@@ -281,10 +287,7 @@ export function evaluateWriteBoundary(targetPath: string, context: BoundaryConte
 			reason: "硬性 Deny-list：禁止模型工具直接写入 %APPDATA%\\pi-assistant 系统配置与 DPAPI 凭证目录。",
 		};
 	}
-	if (
-		normTarget === `${sys.piAgentDir}/trust.json` ||
-		normTarget === `${sys.piAgentDir}/auth.json`
-	) {
+	if (normTarget === `${sys.piAgentDir}/trust.json` || normTarget === `${sys.piAgentDir}/auth.json`) {
 		return {
 			kind: "deny",
 			code: "SECURITY_BLOCKED",
@@ -422,10 +425,7 @@ export function evaluateReadBoundary(targetPath: string, context: BoundaryContex
 	const normCwd = normalizeWindowsPath(context.cwd);
 	const sys = getSystemAndGenericDirs(context.env);
 
-	if (
-		normTarget === `${sys.assistantAppData}/credentials.dat` ||
-		normTarget === `${sys.piAgentDir}/auth.json`
-	) {
+	if (normTarget === `${sys.assistantAppData}/credentials.dat` || normTarget === `${sys.piAgentDir}/auth.json`) {
 		return {
 			kind: "deny",
 			code: "SECURITY_BLOCKED",
@@ -441,7 +441,10 @@ export function evaluateReadBoundary(targetPath: string, context: BoundaryContex
 			reason: "运行态 state/ 与纯派生 index/ 数据库禁止模型文件工具直接读取。",
 		};
 	}
-	if (isSubpathOrEqual(normTarget, `${normWs}/evidence/raw_docs`) || isSubpathOrEqual(normTarget, `${normWs}/evidence/parsed_cache`)) {
+	if (
+		isSubpathOrEqual(normTarget, `${normWs}/evidence/raw_docs`) ||
+		isSubpathOrEqual(normTarget, `${normWs}/evidence/parsed_cache`)
+	) {
 		return { kind: "allow", zone: "raw_docs", normalizedPath: normTarget, triggersExternalSource: true };
 	}
 	if (isSubpathOrEqual(normTarget, `${normWs}/evidence/artifacts`)) {
@@ -452,7 +455,8 @@ export function evaluateReadBoundary(targetPath: string, context: BoundaryContex
 			kind: "deny",
 			code: "SECURITY_BLOCKED",
 			normalizedPath: normTarget,
-			reason: "evidence/ 下仅开放 raw_docs/ 与 artifacts/ 供模型只读，会话轨迹请使用 search_session_history / memory_get。",
+			reason:
+				"evidence/ 下仅开放 raw_docs/ 与 artifacts/ 供模型只读，会话轨迹请使用 search_session_history / memory_get。",
 		};
 	}
 	if (isSubpathOrEqual(normTarget, `${normWs}/knowledge/notes`)) {

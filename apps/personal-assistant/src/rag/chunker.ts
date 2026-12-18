@@ -60,11 +60,7 @@ export function buildDeterministicStructPrefix(params: {
 	tags: readonly string[];
 	docDate: string;
 }): string {
-	const parts = [
-		`文档: ${params.title}`,
-		`路径: ${params.relPath}`,
-		`章节: ${params.section || params.title}`,
-	];
+	const parts = [`文档: ${params.title}`, `路径: ${params.relPath}`, `章节: ${params.section || params.title}`];
 	if (params.pageRange) {
 		parts.push(`页码: ${params.pageRange}`);
 	}
@@ -90,7 +86,10 @@ export function chunkKnowledgeDocument(
 
 	// Procedural memory `knowledge/experience/*.md`: ALWAYS 1 whole single chunk!
 	if (doc.docType === "experience") {
-		const fullBody = doc.sections.map((s) => s.text).join("\n\n").trim();
+		const fullBody = doc.sections
+			.map((s) => s.text)
+			.join("\n\n")
+			.trim();
 		const meta = doc.experienceMeta;
 		const structPrefix = buildDeterministicStructPrefix({
 			title: doc.title,
@@ -101,12 +100,7 @@ export function chunkKnowledgeDocument(
 			docDate: doc.docDate,
 		});
 		// Focus FTS5 shadow segmentation on metadata (`title + when_to_use + symptoms + tags`) as mandated by Section 3.2.3
-		const metadataText = [
-			doc.title,
-			meta?.whenToUse ?? "",
-			...(meta?.symptoms ?? []),
-			...doc.tags,
-		]
+		const metadataText = [doc.title, meta?.whenToUse ?? "", ...(meta?.symptoms ?? []), ...doc.tags]
 			.filter(Boolean)
 			.join(" ");
 
@@ -210,7 +204,11 @@ function splitSectionBodyIntoChunkTexts(sectionText: string, policy: ChunkingPol
 			if (estimateTextTokens(para) <= policy.regularCapTokens) {
 				expandedPieces.push({ text: para, isAtomicContinuation: false });
 			} else {
-				for (const sentChunk of splitLongProseParagraphBySentences(para, policy.targetMaxTokens, policy.regularCapTokens)) {
+				for (const sentChunk of splitLongProseParagraphBySentences(
+					para,
+					policy.targetMaxTokens,
+					policy.regularCapTokens,
+				)) {
 					expandedPieces.push({ text: sentChunk, isAtomicContinuation: false });
 				}
 			}
@@ -257,7 +255,10 @@ function splitSectionBodyIntoChunkTexts(sectionText: string, policy: ChunkingPol
 		const combined = `${bufferText}\n\n${piece.text}`;
 		const combinedTokens = estimateTextTokens(combined);
 
-		if (combinedTokens <= policy.targetMaxTokens || (combinedTokens <= policy.regularCapTokens && piece.text.length < policy.minFragmentChars)) {
+		if (
+			combinedTokens <= policy.targetMaxTokens ||
+			(combinedTokens <= policy.regularCapTokens && piece.text.length < policy.minFragmentChars)
+		) {
 			bufferText = combined;
 		} else {
 			flushBufferWithOverlap(!piece.isAtomicContinuation);
@@ -290,7 +291,10 @@ function splitSectionBodyIntoChunkTexts(sectionText: string, policy: ChunkingPol
  * repeating the original 2-line header (`| h1 | h2 |` + `|---|---|`) and labeling `[表格续块 i/N]`!
  */
 export function splitOversizedMarkdownTable(tableText: string, maxTokens = 1200): string[] {
-	const lines = tableText.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+	const lines = tableText
+		.split("\n")
+		.map((l) => l.trimEnd())
+		.filter((l) => l.trim().length > 0);
 	if (lines.length <= 2) return [tableText];
 
 	const hasSeparator = /^\|?[\s:-]+\|[\s|:-]*$/.test(lines[1] ?? "");
@@ -364,7 +368,9 @@ export function splitOversizedCodeOrMathBlock(unit: AtomicOrProseUnit, maxTokens
 
 	const total = slices.length;
 	const labelName = isMath ? "公式续块" : "代码续块";
-	return slices.map((partLines, idx) => `[${labelName} ${idx + 1}/${total}]\n${openFence}\n${partLines.join("\n")}\n${closeFence}`);
+	return slices.map(
+		(partLines, idx) => `[${labelName} ${idx + 1}/${total}]\n${openFence}\n${partLines.join("\n")}\n${closeFence}`,
+	);
 }
 
 function parseAtomicAndProseUnits(text: string): AtomicOrProseUnit[] {
@@ -442,7 +448,11 @@ function isMarkdownTableLine(trimmedLine: string): boolean {
 	return trimmedLine.startsWith("|") && trimmedLine.includes("|", 1);
 }
 
-function splitLongProseParagraphBySentences(paragraph: string, targetMaxTokens: number, hardCapTokens: number): string[] {
+function splitLongProseParagraphBySentences(
+	paragraph: string,
+	targetMaxTokens: number,
+	hardCapTokens: number,
+): string[] {
 	const sentences = paragraph
 		.split(/(?<=[。！？；.!?;])\s*|\n+/)
 		.map((s) => s.trim())

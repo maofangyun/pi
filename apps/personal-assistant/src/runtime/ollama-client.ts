@@ -160,10 +160,7 @@ export class SharedOllamaClient {
 	private warmedUp = false;
 	private warmingPromise: Promise<boolean> | null = null;
 
-	constructor(
-		config: Partial<OllamaModelConfig> = {},
-		options: { transport?: OllamaHttpTransport } = {},
-	) {
+	constructor(config: Partial<OllamaModelConfig> = {}, options: { transport?: OllamaHttpTransport } = {}) {
 		this.config = { ...DEFAULT_OLLAMA_MODEL_CONFIG, ...config };
 		this.transport = options.transport ?? directNodeHttpTransport;
 	}
@@ -234,13 +231,18 @@ export class SharedOllamaClient {
 	 * Execute a structured JSON inference on `qwen3-4b` (`think: false`, `num_ctx: 2048`, `temperature: 0`)
 	 * with client-side `<= 1,750 Token` budget enforcement and head/tail truncation.
 	 */
-	async generateStructured<T = Record<string, unknown>>(req: StructuredQwenRequest): Promise<{
+	async generateStructured<T = Record<string, unknown>>(
+		req: StructuredQwenRequest,
+	): Promise<{
 		data: T;
 		rawText: string;
 		inputTokensEstimate: number;
 		truncatedInput: boolean;
 	}> {
-		const maxTotalBudget = Math.min(OLLAMA_QWEN_MAX_CLIENT_TOKENS, req.maxInputBudgetTokens ?? OLLAMA_QWEN_MAX_CLIENT_TOKENS);
+		const maxTotalBudget = Math.min(
+			OLLAMA_QWEN_MAX_CLIENT_TOKENS,
+			req.maxInputBudgetTokens ?? OLLAMA_QWEN_MAX_CLIENT_TOKENS,
+		);
 		const schemaJson = JSON.stringify(req.jsonSchema);
 		const fixedTokens = estimateTextTokens(req.systemPrompt) + estimateTextTokens(schemaJson);
 		const maxAllowedUserTokens = maxTotalBudget - OLLAMA_QWEN_OUTPUT_RESERVE_TOKENS - fixedTokens;
@@ -286,9 +288,13 @@ export class SharedOllamaClient {
 			try {
 				data = JSON.parse(rawContent) as T;
 			} catch (error) {
-				throw new AssistantError("OLLAMA_UNAVAILABLE", `本地 qwen3-4b 输出不是合法 JSON：${rawContent.slice(0, 160)}`, {
-					cause: error,
-				});
+				throw new AssistantError(
+					"OLLAMA_UNAVAILABLE",
+					`本地 qwen3-4b 输出不是合法 JSON：${rawContent.slice(0, 160)}`,
+					{
+						cause: error,
+					},
+				);
 			}
 			this.warmedUp = true;
 			return {
@@ -346,16 +352,12 @@ export class SharedOllamaClient {
 			return false;
 		}
 		const unloadCalls = [
-			this.postJson(
-				"/api/generate",
-				{ model: this.config.sidecarModel, prompt: "", keep_alive: 0 },
-				2000,
-			).catch(() => undefined),
-			this.postJson(
-				"/api/embed",
-				{ model: this.config.embeddingModel, input: [], keep_alive: 0 },
-				2000,
-			).catch(() => undefined),
+			this.postJson("/api/generate", { model: this.config.sidecarModel, prompt: "", keep_alive: 0 }, 2000).catch(
+				() => undefined,
+			),
+			this.postJson("/api/embed", { model: this.config.embeddingModel, input: [], keep_alive: 0 }, 2000).catch(
+				() => undefined,
+			),
 		];
 		await Promise.all(unloadCalls);
 		this.warmedUp = false;
@@ -373,9 +375,7 @@ export class SharedOllamaClient {
 		try {
 			const tagsRaw = await this.getJson("/api/tags", 3000);
 			const tagsJson = JSON.parse(tagsRaw) as { models?: Array<{ name?: string }> };
-			const installedModels = (tagsJson.models ?? [])
-				.map((m) => (m.name ?? "").trim())
-				.filter(Boolean);
+			const installedModels = (tagsJson.models ?? []).map((m) => (m.name ?? "").trim()).filter(Boolean);
 
 			let loadedModels: string[] = [];
 			try {

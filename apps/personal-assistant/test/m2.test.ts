@@ -11,7 +11,7 @@
 // - [1B]: intent-router (narrow fast_path, template/Skill <args>-only extraction, 500+500 char slice, <= 800T fixed template & <= 1,750T client budget, 1500ms sync barrier, warming vs degraded, logical OR untrustedExternalInput, entry_id watermark dedup, quit-only async abort)
 // - [1B]: /turns active-branch turn history with post-turn modified files.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -154,7 +154,9 @@ describe("M2.1 Static System Prompt Prefix, Trusted AGENTS.md, Prompt Collisions
 			userProfileBlock: "- 偏好中文技术化表达",
 			memoryTocBlock: "- [evt-1] Q3 报表口径决策",
 			agentsMdBlock: hugeAgentsMd,
-			skills: [{ name: "note-organization", description: "笔记整理 SOP", filePath: "skills/note-organization/SKILL.md" }],
+			skills: [
+				{ name: "note-organization", description: "笔记整理 SOP", filePath: "skills/note-organization/SKILL.md" },
+			],
 			softBudgetTokens: 6000,
 		});
 		expect(breakdown.overBudget).toBe(true);
@@ -378,7 +380,10 @@ describe("M2.2 4-Step Input Pipeline, <agent_status> Budget Trimming & Merged To
 				taintedSources: ["https://untrusted.example.org/post"],
 			},
 			memoryReadOnlyBanner: "Memory: read-only (另一实例 PID=8888 持锁)",
-			driftedFiles: Array.from({ length: 25 }, (_, i) => `D:/Projects/finance-etl/src/module_${i}_with_very_long_filename.ts`),
+			driftedFiles: Array.from(
+				{ length: 25 },
+				(_, i) => `D:/Projects/finance-etl/src/module_${i}_with_very_long_filename.ts`,
+			),
 			todos: Array.from({ length: 20 }, (_, i) => ({
 				id: `step-${i}`,
 				taskId: "tk-1",
@@ -691,8 +696,16 @@ describe("M2.3 FileStateTracker FILE_STALE_READ, ExternalEditUndoStore (/undo-ed
 		try {
 			const sLiveFile = join(paths.sessionsDir, "s-leased.jsonl");
 			const sOldFile = join(paths.sessionsDir, "s-deletable.jsonl");
-			writeFileSync(sLiveFile, `${JSON.stringify({ type: "session", id: "s-leased", timestamp: "2026-11-28T09:00:00Z" })}\n`, "utf8");
-			writeFileSync(sOldFile, `${JSON.stringify({ type: "session", id: "s-deletable", timestamp: "2026-11-28T08:00:00Z" })}\n`, "utf8");
+			writeFileSync(
+				sLiveFile,
+				`${JSON.stringify({ type: "session", id: "s-leased", timestamp: "2026-11-28T09:00:00Z" })}\n`,
+				"utf8",
+			);
+			writeFileSync(
+				sOldFile,
+				`${JSON.stringify({ type: "session", id: "s-deletable", timestamp: "2026-11-28T08:00:00Z" })}\n`,
+				"utf8",
+			);
 			mkdirSync(join(paths.artifactsDir, "s-deletable"), { recursive: true });
 			writeFileSync(join(paths.artifactsDir, "s-deletable", "art.txt"), "artifact", "utf8");
 			const noteKeep = join(paths.notesDir, "keep.md");
@@ -792,7 +805,9 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 			llmFiveSlotBody: "## Goal\n完成季度分析",
 			pins: pinStore.getAll(),
 			activeSkills: [{ name: "local-data-processing", path: "skills/local-data-processing/SKILL.md" }],
-			todos: [{ id: "t1", taskId: "tk1", title: "生成汇总表", status: "in_progress", updatedAt: "2026-11-28T10:00:00Z" }],
+			todos: [
+				{ id: "t1", taskId: "tk1", title: "生成汇总表", status: "in_progress", updatedAt: "2026-11-28T10:00:00Z" },
+			],
 			activeTaskId: "tk1",
 			sourceIndexStore: srcStore,
 			sourceIndexMaxTokens: 300,
@@ -837,10 +852,19 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 			timestamp: `2026-11-28T10:${String(idx).padStart(2, "0")}:00Z`,
 			message:
 				idx % 2 === 0
-					? ({ role: "user", content: `第 ${idx} 轮长对话内容：${"财务报表字段核对与口径讨论。".repeat(35)}`, timestamp: idx + 1 } as AgentMessage)
+					? ({
+							role: "user",
+							content: `第 ${idx} 轮长对话内容：${"财务报表字段核对与口径讨论。".repeat(35)}`,
+							timestamp: idx + 1,
+						} as AgentMessage)
 					: ({
 							role: "assistant",
-							content: [{ type: "text", text: `第 ${idx} 轮分析回复：${"已完成阶段性字段统计与差异说明。".repeat(35)}` }],
+							content: [
+								{
+									type: "text",
+									text: `第 ${idx} 轮分析回复：${"已完成阶段性字段统计与差异说明。".repeat(35)}`,
+								},
+							],
 							api: "openai-completions",
 							provider: "deepseek",
 							model: "deepseek-reasoner",
@@ -957,7 +981,9 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 					return {
 						status: 200,
 						body: JSON.stringify({
-							message: { content: JSON.stringify({ hasProfileWriteSignal: false, untrustedExternalInput: false }) },
+							message: {
+								content: JSON.stringify({ hasProfileWriteSignal: false, untrustedExternalInput: false }),
+							},
 						}),
 					};
 				},
@@ -972,11 +998,15 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 				spilledPasteArtifactPaths: [] as string[],
 				spilledImageArtifactPaths: [] as string[],
 			};
-			const router1 = attachIntentRouterModule(harness1.pi, { config: cfg, workspace: paths }, {
-				ollamaClient: slowOllama,
-				stateDb,
-				getTurnEntryState: () => turnState,
-			});
+			const router1 = attachIntentRouterModule(
+				harness1.pi,
+				{ config: cfg, workspace: paths },
+				{
+					ollamaClient: slowOllama,
+					stateDb,
+					getTurnEntryState: () => turnState,
+				},
+			);
 
 			const bar1 = await router1.evaluateTurnBarrier({
 				sessionId: "s-intent",
@@ -996,7 +1026,9 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 					return {
 						status: 200,
 						body: JSON.stringify({
-							message: { content: JSON.stringify({ hasProfileWriteSignal: true, untrustedExternalInput: false }) },
+							message: {
+								content: JSON.stringify({ hasProfileWriteSignal: true, untrustedExternalInput: false }),
+							},
 						}),
 					};
 				},
@@ -1013,11 +1045,15 @@ describe("M2.4 [1B] C2 Synchronous Boundary Compaction, /pin 20% Cap, intent-rou
 				spilledImageArtifactPaths: [],
 			};
 			let asyncMemoryDispatches = 0;
-			const router2 = attachIntentRouterModule(harness2.pi, { config: cfg, workspace: paths }, {
-				ollamaClient: fastOllama,
-				stateDb,
-				getTurnEntryState: () => turnState,
-			});
+			const router2 = attachIntentRouterModule(
+				harness2.pi,
+				{ config: cfg, workspace: paths },
+				{
+					ollamaClient: fastOllama,
+					stateDb,
+					getTurnEntryState: () => turnState,
+				},
+			);
 			router2.dispatcher.onAsyncMemoryWrite(() => {
 				asyncMemoryDispatches += 1;
 			});

@@ -70,7 +70,11 @@ const FAILURE_ALERT_THRESHOLD = 2;
 export class ToolStatsTracker {
 	private readonly stats = new Map<string, ToolStatsEntry>();
 
-	record(toolName: string, isError: boolean, errorSummary?: string): { consecutiveFailures: number; triggeredAlert: boolean } {
+	record(
+		toolName: string,
+		isError: boolean,
+		errorSummary?: string,
+	): { consecutiveFailures: number; triggeredAlert: boolean } {
 		const existing = this.stats.get(toolName) ?? {
 			calls: 0,
 			failures: 0,
@@ -227,7 +231,9 @@ export function buildAgentStatusWithBudget(input: AgentStatusInput): BuiltAgentS
 				const omitted = activeTodos.length - shown.length;
 				lines.push(`<todos done="${doneCount}">`);
 				for (const t of shown) {
-					lines.push(`  - [${t.status}] ${escapeXmlText(t.id)}: ${escapeXmlText(truncateSingleLine(t.title, 72))}`);
+					lines.push(
+						`  - [${t.status}] ${escapeXmlText(t.id)}: ${escapeXmlText(truncateSingleLine(t.title, 72))}`,
+					);
 				}
 				if (omitted > 0) {
 					lines.push(`  (+${omitted})`);
@@ -413,9 +419,7 @@ export function attachStatusBarModule(
 		}
 
 		const now = nowFn();
-		const syncFragments = options.collectSyncBarrierFragments
-			? await options.collectSyncBarrierFragments()
-			: [];
+		const syncFragments = options.collectSyncBarrierFragments ? await options.collectSyncBarrierFragments() : [];
 
 		const activeRun = options.getActiveTaskRun?.();
 		const built = buildAgentStatusWithBudget({
@@ -531,11 +535,7 @@ function formatDurationMinutes(ms: number): string {
 }
 
 function escapeXmlAttr(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/"/g, "&quot;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;");
+	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function escapeXmlText(value: string): string {

@@ -15,12 +15,8 @@ import type { SharedOllamaClient } from "../runtime/ollama-client.ts";
 import type { WorkspaceWriterLock } from "../runtime/writer-lock.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { WorkspacePaths } from "../workspace.ts";
-import {
-	KnowledgeDatabase,
-	type KnowledgeMetadataFilter,
-	listWorkspaceExperienceEntries,
-} from "./knowledge-db.ts";
-import { OcrCacheStore, parseExplicitPageRangeSpec, type CloudOcrPageInvoker } from "./ocr-cache.ts";
+import { KnowledgeDatabase, type KnowledgeMetadataFilter, listWorkspaceExperienceEntries } from "./knowledge-db.ts";
+import { type CloudOcrPageInvoker, OcrCacheStore, parseExplicitPageRangeSpec } from "./ocr-cache.ts";
 import type { KnowledgeDocType } from "./parser.ts";
 import {
 	type CloudRerankInvoker,
@@ -78,13 +74,17 @@ const SearchKnowledgeParams = Type.Object({
 });
 
 const BrowseKnowledgeIndexParams = Type.Object({
-	dir: Type.Optional(Type.String({ description: "相对于 knowledge/notes 的子目录，省略时读取根目录 _index.md 及行动经验概览" })),
+	dir: Type.Optional(
+		Type.String({ description: "相对于 knowledge/notes 的子目录，省略时读取根目录 _index.md 及行动经验概览" }),
+	),
 });
 
 const MemorySearchParams = Type.Object({
 	query: Type.String({ description: "跨会话 M2 情景记忆检索关键词或主题问题" }),
 	project_key: Type.Optional(Type.String({ description: "可选规范化项目路径精确过滤" })),
-	date_from: Type.Optional(Type.String({ description: "可选起始日期 YYYY-MM-DD（显式指定时间范围时禁用时间软衰减）" })),
+	date_from: Type.Optional(
+		Type.String({ description: "可选起始日期 YYYY-MM-DD（显式指定时间范围时禁用时间软衰减）" }),
+	),
 	date_to: Type.Optional(Type.String({ description: "可选结束日期 YYYY-MM-DD" })),
 	include_archived: Type.Optional(Type.Boolean({ description: "是否包含已 superseded/过期卡片（默认 false）" })),
 	limit: Type.Optional(Type.Number({ description: "返回条数，默认 6", minimum: 1, maximum: 20 })),
@@ -155,10 +155,7 @@ export function parseReindexCommandArgs(rawArgs: string): {
 	targetPath?: string;
 	pagesSpec?: string;
 } {
-	const tokens = rawArgs
-		.trim()
-		.split(/\s+/)
-		.filter(Boolean);
+	const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
 	let fullRebuild = false;
 	let pagesSpec: string | undefined;
 	const positional: string[] = [];
@@ -264,11 +261,22 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 					if (hit.pageRange) {
 						for (let p = hit.pageRange[0]; p <= hit.pageRange[1]; p++) pages.push(p);
 					}
-					const sectionLeaf = hit.section ? hit.section.split(" > ").map((s) => s.trim()).filter(Boolean) : [];
+					const sectionLeaf = hit.section
+						? hit.section
+								.split(" > ")
+								.map((s) => s.trim())
+								.filter(Boolean)
+						: [];
 					const isPdf = hit.docPath.toLowerCase().endsWith(".pdf");
 					deps.sourceIndex.record(
 						{
-							kind: isPdf ? "pdf" : hit.docType === "experience" ? "experience" : hit.docType === "note" ? "note" : "raw_doc",
+							kind: isPdf
+								? "pdf"
+								: hit.docType === "experience"
+									? "experience"
+									: hit.docType === "note"
+										? "note"
+										: "raw_doc",
 							key: hit.docPath,
 							op: "search",
 							...(pages.length > 0 ? { pages } : {}),
@@ -292,7 +300,8 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 	pi.registerTool({
 		name: "browse_knowledge_index",
 		label: "Browse Knowledge Index",
-		description: "读取个人知识库目录级导航（knowledge/notes/_index.md 及 <=25 篇时的活跃行动经验列表），用于先导航再按需检索或精读。",
+		description:
+			"读取个人知识库目录级导航（knowledge/notes/_index.md 及 <=25 篇时的活跃行动经验列表），用于先导航再按需检索或精读。",
 		promptSnippet: "浏览知识库目录导航 _index.md 与活跃行动经验列表",
 		parameters: BrowseKnowledgeIndexParams,
 		async execute(_toolCallId, params) {
@@ -369,7 +378,10 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 		});
 
 		// 4. `memory_get` (M2 Card Details + Active-Branch Raw Transcript Drilldown)
-		pi.registerTool<typeof MemoryGetParams, { found: boolean; id: string; card?: unknown; raw?: string | null; reason?: string }>({
+		pi.registerTool<
+			typeof MemoryGetParams,
+			{ found: boolean; id: string; card?: unknown; raw?: string | null; reason?: string }
+		>({
 			name: "memory_get",
 			label: "Get Episodic Memory Card",
 			description:
@@ -414,7 +426,10 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 					if (found.raw) {
 						lines.push("", "## 原始活跃分支对话切片", found.raw);
 					} else if (found.reason === "session_deleted") {
-						lines.push("", "> [提示] 原始会话 JSONL 已被用户删除 (reason: session_deleted)，以上为持久保留的情景摘要卡片。");
+						lines.push(
+							"",
+							"> [提示] 原始会话 JSONL 已被用户删除 (reason: session_deleted)，以上为持久保留的情景摘要卡片。",
+						);
 					} else {
 						lines.push("", "> [提示] 未在原始会话中找到匹配的节点切片。");
 					}
@@ -422,7 +437,13 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
-					details: { found: true as boolean, id: found.card.rootId, card: found.card, raw: found.raw, reason: found.reason },
+					details: {
+						found: true as boolean,
+						id: found.card.rootId,
+						card: found.card,
+						raw: found.raw,
+						reason: found.reason,
+					},
 				};
 			},
 		});

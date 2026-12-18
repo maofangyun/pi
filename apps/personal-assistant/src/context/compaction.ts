@@ -95,7 +95,9 @@ const SearchSessionHistoryParams = Type.Object({
 		Type.Boolean({ description: "是否跨全部分支检索（默认 false，开启后非活跃分支结果会标注 [非当前分支]）" }),
 	),
 	regex: Type.Optional(
-		Type.Boolean({ description: "是否按正则表达式匹配（默认 false 字面量；开启时模式长度 <= 200 且做防 ReDoS 校验）" }),
+		Type.Boolean({
+			description: "是否按正则表达式匹配（默认 false 字面量；开启时模式长度 <= 200 且做防 ReDoS 校验）",
+		}),
 	),
 	limit: Type.Optional(Type.Integer({ description: "返回条数上限，默认 10，最大 30", minimum: 1, maximum: 30 })),
 });
@@ -174,7 +176,14 @@ export function processC1ToolOutput(params: {
 
 	let previewText: string;
 	if (ITEM_LIST_TOOLS.has(params.toolName)) {
-		previewText = buildItemWiseFrozenPreview(params.toolName, artifactRelPath, params.fullText, bytes, lines.length, maxBytes);
+		previewText = buildItemWiseFrozenPreview(
+			params.toolName,
+			artifactRelPath,
+			params.fullText,
+			bytes,
+			lines.length,
+			maxBytes,
+		);
 	} else {
 		const head = truncateHead(params.fullText, { maxBytes: 3072, maxLines: 30 });
 		const tail = truncateTail(params.fullText, { maxBytes: 2048, maxLines: 20 });
@@ -234,7 +243,13 @@ function isTargetingArtifactsDir(
 	workspaceRoot: string,
 	cwd: string,
 ): boolean {
-	if (toolName !== "bash" && toolName !== "powershell" && toolName !== "grep" && toolName !== "find" && toolName !== "ls") {
+	if (
+		toolName !== "bash" &&
+		toolName !== "powershell" &&
+		toolName !== "grep" &&
+		toolName !== "find" &&
+		toolName !== "ls"
+	) {
 		return false;
 	}
 	const normArtifacts = `${normalizeWindowsPath(workspaceRoot)}/evidence/artifacts`;
@@ -359,7 +374,10 @@ export class PinStore {
 	}
 
 	/** Check pin budget health against current `softThresholdTokens` (in case model/window changed mid-session). */
-	evaluatePinRatioStatus(softThresholdTokens: number, pinMaxRatio = 0.2): "ok" | "warn_over_20pct" | "pause_over_50pct" {
+	evaluatePinRatioStatus(
+		softThresholdTokens: number,
+		pinMaxRatio = 0.2,
+	): "ok" | "warn_over_20pct" | "pause_over_50pct" {
 		if (softThresholdTokens <= 0) return "ok";
 		const total = this.getTotalTokens();
 		if (total > Math.floor(softThresholdTokens * 0.5)) {
@@ -383,9 +401,7 @@ export class PinStore {
 					latest = data.pins
 						.filter(
 							(x): x is PinnedAnchor =>
-								typeof x === "object" &&
-								x !== null &&
-								typeof (x as PinnedAnchor).content === "string",
+								typeof x === "object" && x !== null && typeof (x as PinnedAnchor).content === "string",
 						)
 						.map((p) => ({
 							pinId: typeof p.pinId === "string" ? p.pinId : generateUlid("pin"),
@@ -412,7 +428,12 @@ export class CompactionCircuitBreaker {
 	private cooldownBaselineTokens: number | null = null;
 	private cooldownUnlockDeltaTokens = 0;
 
-	recordSuccess(tokensBefore: number, tokensAfter: number, softThresholdTokens: number, hardWindowTokens: number): {
+	recordSuccess(
+		tokensBefore: number,
+		tokensAfter: number,
+		softThresholdTokens: number,
+		hardWindowTokens: number,
+	): {
 		enteredCooldown: boolean;
 		freedRatio: number;
 	} {
@@ -513,9 +534,7 @@ export function searchSessionHistoryEntries(options: {
 
 	const activeBranchIds = new Set(options.activeBranchEntries.map((e) => e.id));
 	const pool =
-		options.includeAllBranches && options.allSessionEntries
-			? options.allSessionEntries
-			: options.activeBranchEntries;
+		options.includeAllBranches && options.allSessionEntries ? options.allSessionEntries : options.activeBranchEntries;
 
 	const hits: SessionHistoryHit[] = [];
 	const deadlineMs = Date.now() + 250; // Hard 250ms ReDoS / scan guard
@@ -523,7 +542,10 @@ export function searchSessionHistoryEntries(options: {
 	// Search newest-first so most relevant recent history surfaces first
 	for (let i = pool.length - 1; i >= 0 && hits.length < limit; i--) {
 		if (Date.now() > deadlineMs) {
-			throw new AssistantError("TOOL_EXECUTION_ERROR", "会话历史正则检索超时（防 ReDoS 保护已中止扫描），请改用字面量查询。");
+			throw new AssistantError(
+				"TOOL_EXECUTION_ERROR",
+				"会话历史正则检索超时（防 ReDoS 保护已中止扫描），请改用字面量查询。",
+			);
 		}
 		const entry = pool[i];
 		if (!entry || entry.type !== "message") continue;
@@ -863,10 +885,7 @@ export function attachCompactionModule(
 		}
 
 		// Check `/pin` ratio warnings / >50% pause
-		const pinStatus = pinStore.evaluatePinRatioStatus(
-			softThreshold,
-			runtime.config.context.compaction.pinMaxRatio,
-		);
+		const pinStatus = pinStore.evaluatePinRatioStatus(softThreshold, runtime.config.context.compaction.pinMaxRatio);
 		if (pinStatus === "pause_over_50pct" && est.tokens < hardWindow) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(
@@ -877,7 +896,10 @@ export function attachCompactionModule(
 			return undefined;
 		}
 		if (pinStatus === "warn_over_20pct" && ctx.hasUI) {
-			ctx.ui.notify("提示：当前 /pin 钉住内容已超过新压缩阈值的 20%，建议执行 /unpin 清理不再需要的锚点。", "warning");
+			ctx.ui.notify(
+				"提示：当前 /pin 钉住内容已超过新压缩阈值的 20%，建议执行 /unpin 清理不再需要的锚点。",
+				"warning",
+			);
 		}
 
 		if (breaker.isCoolingDown(est.tokens, hardWindow)) {
@@ -905,7 +927,8 @@ export function attachCompactionModule(
 		const firstKeptEntry = branchEntries[cut.firstKeptEntryIndex];
 		const firstKeptEntryId = firstKeptEntry?.id ?? null;
 
-		const historyEnd = cut.isSplitTurn && cut.turnStartIndex >= startIdx ? cut.turnStartIndex : cut.firstKeptEntryIndex;
+		const historyEnd =
+			cut.isSplitTurn && cut.turnStartIndex >= startIdx ? cut.turnStartIndex : cut.firstKeptEntryIndex;
 		const toSummarizeMessages: AgentMessage[] = [];
 		for (let i = startIdx; i < historyEnd; i++) {
 			const e = branchEntries[i];
@@ -1086,7 +1109,10 @@ export function attachCompactionModule(
 		} catch (error) {
 			breaker.recordFailure();
 			if (ctx.hasUI) {
-				ctx.ui.notify(`C2 摘要失败，回退原生压缩：${error instanceof Error ? error.message : String(error)}`, "warning");
+				ctx.ui.notify(
+					`C2 摘要失败，回退原生压缩：${error instanceof Error ? error.message : String(error)}`,
+					"warning",
+				);
 			}
 			return undefined;
 		}
@@ -1156,7 +1182,10 @@ export function attachCompactionModule(
 				const cap = Math.floor(softThreshold * maxRatio);
 				const lines = [
 					`当前分支已钉住锚点（共 ${pinStore.getTotalTokens()} / ${cap} Tokens）：`,
-					...pins.map((p, i) => `  ${i + 1}. [${p.pinId}]${p.entryId ? ` (entry:${p.entryId})` : ""} (${p.tokenEstimate}T): ${p.content}`),
+					...pins.map(
+						(p, i) =>
+							`  ${i + 1}. [${p.pinId}]${p.entryId ? ` (entry:${p.entryId})` : ""} (${p.tokenEstimate}T): ${p.content}`,
+					),
 				];
 				notifyOrLog(ctx, lines.join("\n"), "info");
 				return;
@@ -1188,7 +1217,10 @@ export function attachCompactionModule(
 					return;
 				}
 				const labels = candidates.map((c) => c.label);
-				const chosen = await ctx.ui.select("选择要钉住进 <pinned_requirements> 的当前分支消息：", [...labels, "取消"]);
+				const chosen = await ctx.ui.select("选择要钉住进 <pinned_requirements> 的当前分支消息：", [
+					...labels,
+					"取消",
+				]);
 				if (!chosen || chosen === "取消") return;
 				const picked = candidates[labels.indexOf(chosen)];
 				if (!picked) return;

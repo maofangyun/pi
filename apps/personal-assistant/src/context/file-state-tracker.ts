@@ -70,7 +70,11 @@ export class FileStateTracker {
 	}
 
 	/** Record file fingerprint on `read`, `write`, or `edit` (even partial `read(offset, limit)` records full file fingerprint). */
-	recordFileAccess(targetPath: string, op: "read" | "write" | "edit", baseDir?: string): TrackedFileFingerprint | undefined {
+	recordFileAccess(
+		targetPath: string,
+		op: "read" | "write" | "edit",
+		baseDir?: string,
+	): TrackedFileFingerprint | undefined {
 		const norm = normalizeWindowsPath(targetPath, baseDir);
 		if (!existsSync(norm)) {
 			return undefined;
@@ -104,11 +108,7 @@ export class FileStateTracker {
 				if (data?.files && typeof data.files === "object") {
 					this.files.clear();
 					for (const [normPath, rec] of Object.entries(data.files)) {
-						if (
-							rec &&
-							typeof rec.mtimeMs === "number" &&
-							typeof rec.size === "number"
-						) {
+						if (rec && typeof rec.mtimeMs === "number" && typeof rec.size === "number") {
 							this.files.set(normPath, {
 								mtimeMs: rec.mtimeMs,
 								size: rec.size,
@@ -228,7 +228,11 @@ export class FileStateTracker {
 	}
 
 	/** Throw structured `AssistantError` if `validateBeforeModify` fails. */
-	assertCanModifyOrThrow(targetPath: string, toolKind: "edit" | "write", baseDir?: string): {
+	assertCanModifyOrThrow(
+		targetPath: string,
+		toolKind: "edit" | "write",
+		baseDir?: string,
+	): {
 		normalizedPath: string;
 		isNewFile: boolean;
 		sizeBytes: number;

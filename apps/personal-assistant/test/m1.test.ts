@@ -6,7 +6,16 @@
 // - Single-blob DPAPI CredentialStore batch decrypt + mtime cross-instance refresh + stripCredentialsFromEnv, SharedOllamaClient 4-level priority preemption & <= 1,750T budget, AsyncCloudBackoffCoordinator, & DeepSeek reasoning_content protocol tests.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -24,17 +33,9 @@ import {
 } from "../src/config.ts";
 import { ASSISTANT_STATUS_CUSTOM_TYPE, foldFrozenStatusIntoUserMessages } from "../src/context/status-bar.ts";
 import { TodoStore } from "../src/context/todo.ts";
-import {
-	ALL_ASSISTANT_ERROR_CODES,
-	getErrorCodeMeta,
-	normalizeToAssistantError,
-} from "../src/errors.ts";
+import { ALL_ASSISTANT_ERROR_CODES, getErrorCodeMeta, normalizeToAssistantError } from "../src/errors.ts";
 import { AsyncCloudBackoffCoordinator, ModelRouter } from "../src/runtime/model-router.ts";
-import {
-	isLoopbackOllamaUrl,
-	OLLAMA_PRIORITY,
-	SharedOllamaClient,
-} from "../src/runtime/ollama-client.ts";
+import { isLoopbackOllamaUrl, OLLAMA_PRIORITY, SharedOllamaClient } from "../src/runtime/ollama-client.ts";
 import {
 	computeProjectIdentity,
 	evaluateWriteBoundary,
@@ -47,11 +48,7 @@ import {
 	SchemaVersionError,
 } from "../src/runtime/schema-version.ts";
 import { rebuildCorruptedStateDb, StateDatabase } from "../src/runtime/state-db.ts";
-import {
-	evaluateRunCompletionOutcome,
-	TaskRunManager,
-	TaskRunTransitionError,
-} from "../src/runtime/task-run.ts";
+import { evaluateRunCompletionOutcome, TaskRunManager, TaskRunTransitionError } from "../src/runtime/task-run.ts";
 import { generateUlid } from "../src/runtime/ulid.ts";
 import { isProcessAlive, WorkspaceWriterLock } from "../src/runtime/writer-lock.ts";
 import {
@@ -230,7 +227,13 @@ describe("M1.2 TypeBox Layered Config, Forbidden Workspace Overrides, Safe Diagn
 						maxOutputTokens: 32_768,
 					},
 				},
-				runtime: { maxIterations: 20, maxDurationSec: 600, maxTokensPerRun: 150_000, maxCostCnyPerRun: 1.5, disabledTools: [] },
+				runtime: {
+					maxIterations: 20,
+					maxDurationSec: 600,
+					maxTokensPerRun: 150_000,
+					maxCostCnyPerRun: 1.5,
+					disabledTools: [],
+				},
 			},
 			globalCfgPath,
 		);
@@ -431,9 +434,7 @@ describe("M1.3 Four-Zone Workspace, Single knowledge/ Git Repo, StateDatabase Se
 		if (acq2.kind === "readonly") {
 			expect(acq2.statusBanner).toContain("Memory: read-only");
 		}
-		expect(() => inst2.assertWriterOrThrow()).toThrowError(
-			expect.objectContaining({ code: "LOCK_TIMEOUT" }),
-		);
+		expect(() => inst2.assertWriterOrThrow()).toThrowError(expect.objectContaining({ code: "LOCK_TIMEOUT" }));
 
 		// Session switches (/new, /resume, /fork, /reload) MUST NOT release writer.lock!
 		for (const nonExitReason of ["new", "resume", "fork", "reload"]) {
@@ -566,7 +567,15 @@ describe("M1.4 Streamlined TaskRun State Machine, Approval Timer Pause, Budgets,
 			// Deterministic request_human_input gate: plain text question WITHOUT calling tool with open todo -> incomplete_todo (NOT awaiting_user_reply!)
 			expect(
 				evaluateRunCompletionOutcome({
-					todos: [{ id: "x1", taskId: "tk", title: "待完成步骤", status: "in_progress", updatedAt: "2026-11-28T00:00:00Z" }],
+					todos: [
+						{
+							id: "x1",
+							taskId: "tk",
+							title: "待完成步骤",
+							status: "in_progress",
+							updatedAt: "2026-11-28T00:00:00Z",
+						},
+					],
 					activeTaskId: "tk",
 					requestHumanInputCalled: false,
 				}),
@@ -574,7 +583,15 @@ describe("M1.4 Streamlined TaskRun State Machine, Approval Timer Pause, Budgets,
 
 			expect(
 				evaluateRunCompletionOutcome({
-					todos: [{ id: "x1", taskId: "tk", title: "待完成步骤", status: "in_progress", updatedAt: "2026-11-28T00:00:00Z" }],
+					todos: [
+						{
+							id: "x1",
+							taskId: "tk",
+							title: "待完成步骤",
+							status: "in_progress",
+							updatedAt: "2026-11-28T00:00:00Z",
+						},
+					],
 					activeTaskId: "tk",
 					requestHumanInputCalled: true,
 				}),
@@ -939,7 +956,9 @@ describe("M1.5 DPAPI Single-Blob Credentials, SharedOllamaClient 4-Level Preempt
 			// Assistant message produced while `/thinking off` was active (NO thinking block, only toolCall!)
 			{
 				role: "assistant",
-				content: [{ type: "toolCall", id: "call_off_1", name: "write", arguments: { path: "out.md", content: "ok" } }],
+				content: [
+					{ type: "toolCall", id: "call_off_1", name: "write", arguments: { path: "out.md", content: "ok" } },
+				],
 				api: "openai-completions",
 				provider: "deepseek",
 				model: "deepseek-reasoner",

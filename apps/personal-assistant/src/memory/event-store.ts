@@ -88,11 +88,7 @@ export interface EpisodeDeleteEvent {
 	reason?: string;
 }
 
-export type EpisodeMemoryEvent =
-	| EpisodeAddEvent
-	| EpisodeUpdateEvent
-	| EpisodeSupersedeEvent
-	| EpisodeDeleteEvent;
+export type EpisodeMemoryEvent = EpisodeAddEvent | EpisodeUpdateEvent | EpisodeSupersedeEvent | EpisodeDeleteEvent;
 
 export interface OrderedEpisodeEventEnvelope {
 	fileName: string;
@@ -216,7 +212,10 @@ export function parseAndValidateEpisodeEvent(raw: unknown, sourceLabel = "events
 		}
 		const targetId = typeof rec.target_id === "string" ? rec.target_id.trim() : "";
 		if (!targetId) {
-			throw new AssistantError("CONFIG_INVALID", `M2 SUPERSEDE 事件缺少被取代旧卡根 ID target_id（${sourceLabel}）。`);
+			throw new AssistantError(
+				"CONFIG_INVALID",
+				`M2 SUPERSEDE 事件缺少被取代旧卡根 ID target_id（${sourceLabel}）。`,
+			);
 		}
 		return { ...common, op: "SUPERSEDE", target_id: targetId };
 	}
@@ -249,7 +248,10 @@ export class EventStore {
 	 * Append a validated M2 event ONLY to the tail of the current month file (`YYYY-MM.jsonl`).
 	 * Returns the written file path for path-scoped Git commit.
 	 */
-	appendEvent(event: EpisodeMemoryEvent, now = new Date()): { filePath: string; fileName: string; event: EpisodeMemoryEvent } {
+	appendEvent(
+		event: EpisodeMemoryEvent,
+		now = new Date(),
+	): { filePath: string; fileName: string; event: EpisodeMemoryEvent } {
 		const validated = parseAndValidateEpisodeEvent(event);
 		mkdirSync(this.eventsDir, { recursive: true });
 		const fileName = formatEventMonthFileName(now);
@@ -259,7 +261,11 @@ export class EventStore {
 	}
 
 	/** Append a minimal `DELETE` tombstone event (used by `/memory forget <evt_id>`). */
-	appendDeleteTombstone(targetRootId: string, reason = "user_forget", now = new Date()): {
+	appendDeleteTombstone(
+		targetRootId: string,
+		reason = "user_forget",
+		now = new Date(),
+	): {
 		filePath: string;
 		event: EpisodeDeleteEvent;
 	} {
