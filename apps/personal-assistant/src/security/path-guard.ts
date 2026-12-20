@@ -4,6 +4,7 @@
 import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantRuntime } from "../extension.ts";
+import { evaluateReadBoundary, evaluateWriteBoundary } from "../runtime/path-utils.ts";
 import type { WorkspacePaths } from "../workspace.ts";
 
 export type PathZone =
@@ -28,6 +29,7 @@ export function createPathBoundaryPolicy(
 ): PathBoundaryPolicy {
 	return {
 		readOnlyDirs: [
+			{ name: "evidence/raw_docs", path: resolve(workspace.rawDocsDir) },
 			{ name: "evidence/raw_pdfs", path: resolve(workspace.rawPdfsDir) },
 			{ name: "evidence/sessions", path: resolve(workspace.sessionsDir) },
 			{ name: "evidence/traces", path: resolve(workspace.tracesDir) },
@@ -144,6 +146,40 @@ export function attachPathGuard(
 		if (!targetPath) return undefined;
 
 		const decision = checkFileToolAccess(event.toolName, targetPath, ctx.cwd, policy);
+		const boundaryCtx = { cwd: ctx.cwd, workspaceRoot: runtime.workspace.root };
+
+		// Hard Deny-list always wins even inside controlled workspace/cwd zones.
+		if (decision.allowed && MUTATION_TOOLS.has(event.toolName)) {
+			const writeCheck = evaluateWriteBoundary(targetPath, boundaryCtx);
+			if (writeCheck.kind === "deny" && writeCheck.code === "SECURITY_BLOCKED") {
+				return {
+					block: true,
+					reason: `层 1 安全拦截：${writeCheck.reason}`,
+				};
+			}
+			return undefined;
+		}
+
+		if (!decision.allowed && decision.zone.kind === "unauthorized") {
+			if (READ_TOOLS.has(event.toolName)) {
+				const readCheck = evaluateReadBoundary(targetPath, boundaryCtx);
+				if (readCheck.kind === "allow" && readCheck.zone === "cwd") {
+					return undefined;
+				}
+			} else if (MUTATION_TOOLS.has(event.toolName)) {
+				const writeCheck = evaluateWriteBoundary(targetPath, boundaryCtx);
+				if (writeCheck.kind === "allow_cwd") {
+					return undefined;
+				}
+				if (writeCheck.kind === "require_layer3_approval" || writeCheck.kind === "deny") {
+					return {
+						block: true,
+						reason: `层 1 安全拦截：${writeCheck.reason}`,
+					};
+				}
+			}
+		}
+
 		if (!decision.allowed) {
 			return {
 				block: true,

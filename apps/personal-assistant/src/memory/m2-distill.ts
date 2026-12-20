@@ -5,13 +5,15 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseSessionEntries, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AssistantConfig } from "../config.ts";
 import { estimateTextTokens } from "../context/token-estimator.ts";
 import { AssistantError } from "../errors.ts";
-import type { AsyncCloudBackoffCoordinator } from "../runtime/model-router.ts";
+import type { AsyncCloudBackoffCoordinator, ModelRouter } from "../runtime/model-router.ts";
 import type { DistillJobRow, StateDatabase } from "../runtime/state-db.ts";
 import { generateUlid } from "../runtime/ulid.ts";
 import type { ProcessLivenessChecker, WorkspaceWriterLock } from "../runtime/writer-lock.ts";
 import { isProcessAlive } from "../runtime/writer-lock.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
 import { commitKnowledgePaths } from "../workspace.ts";
 import {
 	buildEpisodeContextPrefix,
@@ -763,4 +765,82 @@ function reconstructBranchToEntry(entries: readonly SessionEntry[], targetLeafId
 		cur = cur.parentId ? byId.get(cur.parentId) : undefined;
 	}
 	return chain.reverse();
+}
+
+const M2_DISTILL_SYSTEM_PROMPT = [
+	"你是 M2 情景记忆蒸馏器。基于只读背景、增量对话切片与已有相似记忆卡，判断是否需要记录或更新长期情景事件。",
+	'输出严格 JSON：`{"op":"ADD"|"UPDATE"|"SUPERSEDE"|"NOOP","target_id":null,"topic":"简短主题","summary":"客观摘要","confidence":"high"|"medium"|"low","entities":[],"decisions":[],"open_loops":[],"artifacts":[],"expires_at":null}`。',
+	'若增量对话只是闲聊或无值得跨会话记忆的进展/决策，返回 `{"op":"NOOP"}`。',
+].join("\n");
+
+function extractJsonObject(rawText: string): string {
+	const trimmed = rawText.trim();
+	const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+	const candidate = fenceMatch?.[1]?.trim() ?? trimmed;
+	const start = candidate.indexOf("{");
+	const end = candidate.lastIndexOf("}");
+	if (start >= 0 && end > start) {
+		return candidate.slice(start, end + 1);
+	}
+	return candidate;
+}
+
+/**
+ * Create the default cloud M2 episode distiller backed by `models.asyncCloud` (`deepseek-chat` non-thinking).
+ */
+export function createCloudM2EpisodeDistiller(deps: {
+	modelRouter: ModelRouter;
+	credentialStore: CredentialStore;
+	config: AssistantConfig;
+}): M2DistillLlmFn {
+	return async (params) => {
+		const asyncCfg = deps.config.models.asyncCloud;
+		const primaryCfg = deps.config.models.primary;
+		const apiKey = deps.credentialStore.resolve({
+			credentialRef: asyncCfg.credentialRef ?? primaryCfg.credentialRef,
+			fallbackEnvVar: deps.config.models.main.apiKeyEnv ?? "DEEPSEEK_API_KEY",
+			provider: asyncCfg.provider,
+		});
+
+		const similarSummary =
+			params.similarActiveCards.length === 0
+				? "(无)"
+				: params.similarActiveCards.map((c) => `- [${c.rootId}] (${c.topic}): ${c.summary}`).join("\n");
+
+		const userPayload = [
+			`projectKey: ${params.projectKey ?? "null"}`,
+			`projectLabel: ${params.projectLabel ?? "null"}`,
+			"",
+			"相似活跃卡片：",
+			similarSummary,
+			"",
+			"只读背景：",
+			params.readOnlyBackgroundText || "(无)",
+			"",
+			"增量对话：",
+			params.deltaTurnsText,
+		].join("\n");
+
+		const resp = await deps.modelRouter.invokeAsyncNonThinking(
+			{
+				messages: [
+					{ role: "system", content: M2_DISTILL_SYSTEM_PROMPT },
+					{ role: "user", content: userPayload },
+				],
+				jsonMode: true,
+				maxTokens: 1500,
+			},
+			{ apiKey },
+		);
+
+		try {
+			const parsed = JSON.parse(extractJsonObject(resp.content)) as Partial<RawM2DistillDecision>;
+			if (parsed.op === "ADD" || parsed.op === "UPDATE" || parsed.op === "SUPERSEDE" || parsed.op === "NOOP") {
+				return parsed as RawM2DistillDecision;
+			}
+			return { op: "NOOP" };
+		} catch {
+			return { op: "NOOP" };
+		}
+	};
 }

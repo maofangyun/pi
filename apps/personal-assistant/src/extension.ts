@@ -51,12 +51,13 @@ import {
 	type AttachedIntentRouterController,
 	attachIntentRouterModule,
 	getLatestBranchUserEntryId,
+	type IntentEnvelope,
 } from "./intent/index.ts";
 import { ProfileCandidatePool } from "./memory/candidate-pool.ts";
 import { EventStore } from "./memory/event-store.ts";
-import { type M2DistillLlmFn, MemoryDistillCoordinator } from "./memory/m2-distill.ts";
+import { createCloudM2EpisodeDistiller, type M2DistillLlmFn, MemoryDistillCoordinator } from "./memory/m2-distill.ts";
 import { MemoryIndexDatabase } from "./memory/memory-index-db.ts";
-import type { ProfileExtractorLlmFn } from "./memory/profile-extractor.ts";
+import { createCloudM1ProfileExtractor, type ProfileExtractorLlmFn } from "./memory/profile-extractor.ts";
 import { ProfileMerger } from "./memory/profile-merger.ts";
 import { attachProfileRevokeTool } from "./memory/profile-revoke.ts";
 import { DEFAULT_M1_PROFILE_BUDGET_TOKENS, ProfileStore } from "./memory/profile-store.ts";
@@ -73,6 +74,7 @@ import { computeProjectIdentity, type ProjectIdentity } from "./runtime/path-uti
 import { type AttachedResilience, attachResilienceModule, type ResilienceOptions } from "./runtime/resilience.ts";
 import { StateDatabase } from "./runtime/state-db.ts";
 import { attachTaskRunModule, isTerminalTaskRunStatus, type TaskRunManager } from "./runtime/task-run.ts";
+import { generateUlid } from "./runtime/ulid.ts";
 import { getCurrentProcessStartedAt, WorkspaceWriterLock } from "./runtime/writer-lock.ts";
 import {
 	type AttachDockerSandboxOptions,
@@ -527,8 +529,12 @@ export function attachAssistantExtension(
 		sessionsDir: runtime.workspace.sessionsDir,
 		knowledgeDir: runtime.workspace.knowledgeDir,
 		asyncCoordinator: modelRouter.asyncCoordinator,
-		invokeM1Extractor: options?.m1ExtractorLlm,
-		invokeM2Distiller: options?.m2DistillerLlm,
+		invokeM1Extractor:
+			options?.m1ExtractorLlm ??
+			createCloudM1ProfileExtractor({ modelRouter, credentialStore, config: runtime.config }),
+		invokeM2Distiller:
+			options?.m2DistillerLlm ??
+			createCloudM2EpisodeDistiller({ modelRouter, credentialStore, config: runtime.config }),
 	});
 
 	// -------------------------------------------------------------------------
@@ -577,6 +583,7 @@ export function attachAssistantExtension(
 		}
 	});
 
+	let lastIntentEnvelope: IntentEnvelope | undefined;
 	const systemPrompt = attachSystemPromptModule(pi, runtime, {
 		getSessionLockedSnapshot: () => configManager.getSessionLockedSnapshot(),
 		isMemoryEnabled: () => stateDb.isMemoryEnabled(),
@@ -605,6 +612,7 @@ export function attachAssistantExtension(
 				sessionId: active?.sessionId ?? "active",
 				promptText: state.rawUserText,
 			});
+			lastIntentEnvelope = evalRes.envelope;
 			if (evalRes.envelope.untrustedExternalInput && active) {
 				taskRunManager.markTainted(active.runId, "untrusted_user_paste");
 			}
@@ -793,18 +801,50 @@ export function attachAssistantExtension(
 		}
 	});
 
-	// Record `turn_meta` (`hasExternalSource`, `untrustedExternalInput`, `userEntryId`) at `turn_end` for M1/M2 distillation!
+	// Record `turn_meta` (`hasExternalSource`, `untrustedExternalInput`, `userEntryId`) at `turn_end`
+	// and enqueue real-time single-turn M1 `profile_extract` using the persisted `userEntryId`.
 	pi.on("turn_end", (event, ctx) => {
 		if (event.message.role !== "assistant") return;
+		const sessionId = ctx.sessionManager.getSessionId();
 		const branch = ctx.sessionManager.getBranch();
 		const userEntryId = getLatestBranchUserEntryId(branch);
 		const activeRun = taskRunManager.getActiveRun();
+		const envelope = lastIntentEnvelope;
+		lastIntentEnvelope = undefined;
+
 		pi.appendEntry("turn_meta", {
 			userEntryId,
 			hasExternalSource: Boolean(activeRun?.tainted),
 			untrustedExternalInput: intentRouter.getLatestTurnUntrustedExternalInput(),
 			timestamp: new Date().toISOString(),
 		});
+
+		if (!userEntryId || !stateDb.isMemoryEnabled()) return;
+		if (envelope?.routeMode === "llm_evaluated" && !envelope.memorySignal.hasProfileWriteSignal) {
+			stateDb.upsertWatermark({
+				sessionId,
+				pipeline: "m1_profile",
+				branchLeafId: userEntryId,
+				reviewedEntries: [userEntryId],
+			});
+			return;
+		}
+		if (!intentRouter.getLatestTurnUntrustedExternalInput()) {
+			stateDb.enqueueDistillJob({
+				jobId: generateUlid("job"),
+				sessionId,
+				startEntryId: userEntryId,
+				endEntryId: userEntryId,
+				jobType: "profile_extract",
+			});
+		}
+	});
+
+	pi.on("agent_end", () => {
+		modelRouter.asyncCoordinator.setForegroundStreaming(false);
+		if (writerLock.canWriteWorkspace() && !options?.disableBackgroundStartupTasks) {
+			void distillCoordinator.drainQueue({ maxJobs: 2 }).catch(() => undefined);
+		}
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {

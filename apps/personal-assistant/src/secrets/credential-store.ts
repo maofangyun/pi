@@ -2,7 +2,7 @@
 // proper-lockfile serialized writes, mtime cross-instance cache refresh, and full subprocess env stripping.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { AssistantError } from "../errors.ts";
@@ -22,6 +22,7 @@ export interface DecryptedCredentialMapPayload {
 export interface CredentialMetadata {
 	ref: string;
 	updatedAt: string;
+	backedUpCorruptFile?: string;
 }
 
 export type CredentialSource = "dpapi" | "env" | "pi_auth_json";
@@ -204,6 +205,12 @@ export function createWindowsDpapiCipher(): CredentialCipher {
 					"当前非 Windows 环境，无法调用 Windows DPAPI；测试环境请注入自定义 cipher。",
 				);
 			}
+			const trimmedCipher = ciphertext.trim();
+			if (trimmedCipher.startsWith("{")) {
+				throw new CredentialStoreError(
+					"检测到旧版 JSON 格式的 credentials.dat，与当前单块 DPAPI Base64 格式不兼容。请执行 /credentials set <名称> 自动备份旧文件并重新录入。",
+				);
+			}
 			const script = [
 				"$ErrorActionPreference = 'Stop'",
 				"Add-Type -AssemblyName System.Security",
@@ -214,7 +221,7 @@ export function createWindowsDpapiCipher(): CredentialCipher {
 			].join("; ");
 			try {
 				const outB64 = execFileSync(psBin, ["-NoProfile", "-NonInteractive", "-Command", script], {
-					input: ciphertext.trim(),
+					input: trimmedCipher,
 					encoding: "utf8",
 					timeout: 15_000,
 					env: stripCredentialsFromEnv(process.env),
@@ -377,9 +384,22 @@ export class CredentialStore {
 
 		const updatedAt = new Date().toISOString();
 		mkdirSync(dirname(this.filePath), { recursive: true });
+		let backedUpCorruptFile: string | undefined;
 
 		withProperFileLockSync(this.filePath, () => {
-			const current = this.readDecryptedPayloadOrEmpty();
+			let current: DecryptedCredentialMapPayload;
+			try {
+				current = this.readDecryptedPayloadOrEmpty();
+			} catch (error) {
+				if (!(error instanceof CredentialStoreError) || !existsSync(this.filePath)) {
+					throw error;
+				}
+				const stamp = updatedAt.replace(/[:.]/g, "-");
+				const backupPath = `${this.filePath}.bak-${stamp}`;
+				copyFileSync(this.filePath, backupPath);
+				backedUpCorruptFile = backupPath;
+				current = { version: 1, updatedAt, credentials: {} };
+			}
 			current.credentials[normalizedRef] = secret;
 			current.updatedAt = updatedAt;
 			const cipherBlob = this.cipher.encrypt(JSON.stringify(current));
@@ -395,7 +415,11 @@ export class CredentialStore {
 			this.unlocked = true;
 		});
 
-		return { ref: normalizedRef, updatedAt };
+		return {
+			ref: normalizedRef,
+			updatedAt,
+			...(backedUpCorruptFile ? { backedUpCorruptFile } : {}),
+		};
 	}
 
 	/** Read a cached secret from main-process memory, auto-refreshing if `mtime` changed on disk. */

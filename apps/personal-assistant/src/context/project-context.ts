@@ -115,6 +115,9 @@ export const PROTECTED_BUILTIN_COMMANDS: ReadonlySet<string> = new Set([
 	"evolve",
 	"promote-skill",
 	"budget",
+	"rollback",
+	"assistant-status",
+	"cancel",
 ]);
 
 export interface TrustedAgentsLoadResult {
@@ -654,8 +657,17 @@ export function attachProjectContextModule(
 		},
 	});
 
-	// Load `knowledge/prompts/*.md` with built-in collision protection
-	const existingCommands = pi.getCommands().map((c) => c.name);
+	// Load `knowledge/prompts/*.md` with built-in collision protection.
+	// Note: `pi.getCommands()` throws during extension loading before `bindCore()`;
+	// `PROTECTED_BUILTIN_COMMANDS` already guards all built-in commands in that phase.
+	let existingCommands: string[] = [];
+	if (typeof pi.getCommands === "function") {
+		try {
+			existingCommands = pi.getCommands().map((c) => c.name);
+		} catch {
+			existingCommands = [];
+		}
+	}
 	const promptResult = loadWorkspacePromptTemplates(runtime.workspace.promptsDir, existingCommands);
 	for (const tpl of promptResult.templates) {
 		pi.registerCommand(tpl.name, {

@@ -25,6 +25,7 @@
 		"clean": "node ../../scripts/package-files.mjs clean dist",
 		"pack:local": "node scripts/pack-local.mjs",
 		"verify:env": "node scripts/verify-runtime-env.mjs",
+		"test:e2e:installed": "node e2e-blackbox/run-e2e.mjs",
 		"start": "node --import ./src/source-resolver.ts src/cli.ts",
 		"init": "node --import ./src/source-resolver.ts src/cli.ts --init",
 		"eval": "node --import ./src/source-resolver.ts evals/rag/run-rag-eval.ts --ablation",

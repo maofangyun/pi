@@ -67,9 +67,12 @@ export function attachCredentialsCommand(
 				try {
 					const meta = credStore.set(ref, secret);
 					options.onCredentialUpdated?.(meta.ref, secret);
+					const backupHint = meta.backedUpCorruptFile
+						? `（原无法解密的旧凭据文件已自动备份至 ${meta.backedUpCorruptFile} 并重建）`
+						: "";
 					notifyOrLog(
 						ctx,
-						`已将凭据 "${meta.ref}" 经 DPAPI 加密存入 ${credStore.getFilePath()}（Hot-Reload 即时生效）。`,
+						`已将凭据 "${meta.ref}" 经 DPAPI 加密存入 ${credStore.getFilePath()}（Hot-Reload 即时生效）。${backupHint}`,
 						"info",
 					);
 				} catch (error) {

@@ -5,8 +5,11 @@
 // - `user_self_fact` attribution filter + `evidence_quote` normalized fuzzy match + explicit/implicit triple rule (PA-MEM-06).
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AssistantConfig } from "../config.ts";
 import { estimateTextTokens } from "../context/token-estimator.ts";
+import type { ModelRouter } from "../runtime/model-router.ts";
 import type { StateDatabase } from "../runtime/state-db.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
 import {
 	DEFAULT_M1_CONTENT_MAX_TOKENS,
 	DEFAULT_M1_SCOPE_MAX_TOKENS,
@@ -328,15 +331,78 @@ export function validateAndFilterExtractedSignals(
 /** Build the system prompt for Cloud DeepSeek non-thinking M1 Stateless Extractor. */
 export function buildM1ExtractorSystemPrompt(): string {
 	return [
-		'你是 M1 核心用户画像无状态抽取器。从给定的用户对话轮次中提取关于用户本人的长期偏好、约束、背景或阶段目标，输出 JSON `{ "signals": [...] }`。',
+		'你是 M1 核心用户画像无状态抽取器。从给定的用户对话轮次中提取关于用户本人的长期偏好、身份背景、工具栈、约束或阶段目标，输出严格 JSON `{ "signals": [...] }`。',
 		"硬性规则：",
 		'1. 默认 NOOP 优先；无明确长期价值直接返回 `{ "signals": [] }`。',
 		"2. 字段顺序：`evidence_quote` 必须放在第一字段，且必须逐字摘自 `<user>` 原文（严禁从 `<prev_assistant_context>` 或想象中摘录）。",
-		"3. attribution 仅在陈述用户本人事实时填 `user_self_fact`；假设/角色扮演（`hypothetical_or_roleplay`）、第三方资料（`third_party_or_material`）、单次临时任务（`ephemeral_task`）一律跳过。",
-		"4. 槽位 slot_key 取值：`identity_role` | `domain_tools` | `output_preference` | `hard_constraints` | `active_goals` | `unclassified_facts`。`content` <= 80 Tokens，`scope` <= 30 Tokens。",
-		"5. 显隐式三重铁律：仅当用户原话同时具备①显式持久/规范触发词（如“以后都/统一用/永远禁止/我是...”）、②零跳直白表达、③明确范围或持久性，且不依赖上一轮助手提议时，`inference_level` 才填 `explicit`（并将三项布尔标记置 true）；凡依赖助手提议确认（`relies_on_assistant_proposal: true`）或带推测色彩（如“感觉 X 挺爽”）一律填 `inferred`。",
+		"3. 每条信号包含字段：`evidence_quote`（string）、`turn_entry_id`（string）、`action`（`OBSERVE_FACT` | `CLOSURE_EVENT` | `REVOKE_INTENT` | `NOOP`）、`attribution`（`user_self_fact` | `hypothetical_or_roleplay` | `third_party_or_material` | `ephemeral_task`）、`slot_key`（`identity_role` | `domain_tools` | `output_preference` | `hard_constraints` | `active_goals` | `unclassified_facts`）、`content`（<=80 Tokens）、`scope`（<=30 Tokens）、`relies_on_assistant_proposal`（boolean）、`has_explicit_trigger_phrase`（boolean）、`is_zero_hop_direct`（boolean）、`has_explicit_persistence_or_scope`（boolean）、`inference_level`（`explicit` | `inferred`）。",
+		"4. attribution 仅在陈述用户本人事实时填 `user_self_fact`；假设/角色扮演、第三方资料、单次临时任务一律跳过。",
+		"5. 显隐式三重铁律：仅当用户原话同时具备①显式持久/规范/身份触发词（如“以后都/统一用/永远禁止/我是一名.../我是...”）、②零跳直白表达、③明确范围或持久身份，且不依赖上一轮助手提议时，`inference_level` 才填 `explicit`（并将三项布尔标记置 true）；凡依赖助手提议确认或带推测色彩一律填 `inferred`。",
 		'6. 若用户宣布某阶段目标已结束（如“面试结束了”），输出 `action: "CLOSURE_EVENT"`；若用户要求删除之前记住的偏好，输出 `action: "REVOKE_INTENT"`。',
+		'示例：输入 `<turn id="u1"><user>我是一名Java开发，平时主要做后端微服务</user></turn>` ->',
+		'{"signals":[{"evidence_quote":"我是一名Java开发","turn_entry_id":"u1","action":"OBSERVE_FACT","attribution":"user_self_fact","slot_key":"identity_role","content":"Java 后端开发工程师，主要做后端微服务","scope":"全局默认","relies_on_assistant_proposal":false,"has_explicit_trigger_phrase":true,"is_zero_hop_direct":true,"has_explicit_persistence_or_scope":true,"inference_level":"explicit"}]}',
 	].join("\n");
+}
+
+function extractJsonObjectFromLlmText(rawText: string): string {
+	const trimmed = rawText.trim();
+	const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+	const candidate = fenceMatch?.[1]?.trim() ?? trimmed;
+	const start = candidate.indexOf("{");
+	const end = candidate.lastIndexOf("}");
+	if (start >= 0 && end > start) {
+		return candidate.slice(start, end + 1);
+	}
+	return candidate;
+}
+
+/**
+ * Create the default cloud M1 profile extractor backed by `models.asyncCloud` (`deepseek-chat` non-thinking).
+ */
+export function createCloudM1ProfileExtractor(deps: {
+	modelRouter: ModelRouter;
+	credentialStore: CredentialStore;
+	config: AssistantConfig;
+}): ProfileExtractorLlmFn {
+	return async (turns) => {
+		const asyncCfg = deps.config.models.asyncCloud;
+		const primaryCfg = deps.config.models.primary;
+		const apiKey = deps.credentialStore.resolve({
+			credentialRef: asyncCfg.credentialRef ?? primaryCfg.credentialRef,
+			fallbackEnvVar: deps.config.models.main.apiKeyEnv ?? "DEEPSEEK_API_KEY",
+			provider: asyncCfg.provider,
+		});
+
+		const userPayload = turns
+			.map((t) => {
+				const parts = [`<turn id="${t.userEntryId}">`];
+				if (t.previousAssistantText) {
+					parts.push(`<prev_assistant_context>${t.previousAssistantText.slice(0, 600)}</prev_assistant_context>`);
+				}
+				parts.push(`<user>${t.userText}</user>`, "</turn>");
+				return parts.join("\n");
+			})
+			.join("\n\n");
+
+		const resp = await deps.modelRouter.invokeAsyncNonThinking(
+			{
+				messages: [
+					{ role: "system", content: buildM1ExtractorSystemPrompt() },
+					{ role: "user", content: userPayload },
+				],
+				jsonMode: true,
+				maxTokens: 1500,
+			},
+			{ apiKey },
+		);
+
+		try {
+			const parsed = JSON.parse(extractJsonObjectFromLlmText(resp.content)) as { signals?: unknown };
+			return Array.isArray(parsed.signals) ? (parsed.signals as RawExtractorSignalItem[]) : [];
+		} catch {
+			return [];
+		}
+	};
 }
 
 /** Execute M1 batch extraction over a session branch and advance `m1_profile` watermark. */
