@@ -295,8 +295,8 @@ describe("M1.2 TypeBox Layered Config, Forbidden Workspace Overrides, Safe Diagn
 		expect(mgr.getSessionLockedSnapshot().userProfileMaxTokens).toBe(1500); // Session-Locked stayed frozen!
 	});
 
-	it("defines all 28 standard AssistantErrorCodes and normalizes Node/SQLite/timeout boundaries cleanly", () => {
-		expect(ALL_ASSISTANT_ERROR_CODES).toHaveLength(28);
+	it("defines all 35 standard AssistantErrorCodes and normalizes Node/SQLite/timeout boundaries cleanly", () => {
+		expect(ALL_ASSISTANT_ERROR_CODES).toHaveLength(35);
 		for (const code of ALL_ASSISTANT_ERROR_CODES) {
 			const meta = getErrorCodeMeta(code);
 			expect(meta.retryable).toEqual(expect.any(Boolean));

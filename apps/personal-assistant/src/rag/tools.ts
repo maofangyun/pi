@@ -12,6 +12,7 @@ import type { EventStore } from "../memory/event-store.ts";
 import type { MemoryIndexDatabase } from "../memory/memory-index-db.ts";
 import type { ProfileStore } from "../memory/profile-store.ts";
 import type { SharedOllamaClient } from "../runtime/ollama-client.ts";
+import { isTrustedRawDocPath } from "../runtime/path-utils.ts";
 import type { WorkspaceWriterLock } from "../runtime/writer-lock.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { WorkspacePaths } from "../workspace.ts";
@@ -41,6 +42,7 @@ export interface RagModuleDeps {
 	ocrInvoker?: CloudOcrPageInvoker;
 	knowledgeDb?: KnowledgeDatabase;
 	ocrCache?: OcrCacheStore;
+	onExternalContentIngested?: (source: string) => void;
 }
 
 export interface AttachedRagModule {
@@ -287,6 +289,19 @@ export function attachRagModule(pi: ExtensionAPI, deps: RagModuleDeps): Attached
 					);
 				}
 				persistSourceIndexIfPresent();
+			}
+
+			// Mark branch tainted ONLY when search_knowledge actually returns a non-trusted raw_doc hit (Section 4.4.3)!
+			if (deps.onExternalContentIngested) {
+				const trustedDirs = deps.config.security.trustedRawDocDirs;
+				const untrustedHit = result.hits.find(
+					(h) =>
+						h.docType === "raw_doc" &&
+						!isTrustedRawDocPath(resolve(deps.workspace.root, h.docPath), deps.workspace.root, trustedDirs),
+				);
+				if (untrustedHit) {
+					deps.onExternalContentIngested(`search_knowledge:${untrustedHit.docPath}`);
+				}
 			}
 
 			return {

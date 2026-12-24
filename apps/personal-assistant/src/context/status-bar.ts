@@ -39,6 +39,9 @@ export interface AgentStatusInput {
 		taintedSources?: string[];
 	};
 	dockerSandboxEnabled: boolean;
+	sidecarEnabled?: boolean;
+	tainted?: boolean;
+	taintedSources?: string[];
 	intentStatus?: "ok" | "warming" | "degraded";
 	memoryReadOnlyBanner?: string;
 	extraHardAlerts?: string[];
@@ -119,8 +122,13 @@ export function buildAgentStatusWithBudget(input: AgentStatusInput): BuiltAgentS
 	if (!input.dockerSandboxEnabled) {
 		p0Alerts.push("Sandbox: off (host-fallback)");
 	}
-	if (input.taskRun?.tainted) {
-		const src = (input.taskRun.taintedSources ?? []).slice(0, 2).join(",") || "external";
+	if (input.sidecarEnabled === false) {
+		p0Alerts.push("Sidecar: off (manual-approval)");
+	}
+	const isTainted = input.tainted ?? input.taskRun?.tainted ?? false;
+	if (isTainted) {
+		const rawSources = input.taintedSources ?? input.taskRun?.taintedSources ?? [];
+		const src = rawSources.slice(0, 2).join(",") || "external";
 		p0Alerts.push(`tainted(${src})`);
 	}
 	if (input.intentStatus === "degraded") {
@@ -385,6 +393,7 @@ export function readKnowledgeGitSummary(knowledgeDir: string): KnowledgeGitSumma
 export interface AttachStatusBarOptions {
 	nowFn?: () => Date;
 	getActiveTaskRun?: () => TaskRunRecord | undefined;
+	getTaintState?: () => { tainted: boolean; sources: string[] };
 	getActiveSkills?: () => readonly ActiveSkillRecord[];
 	getNewlyDriftedFiles?: () => readonly string[];
 	getIntentStatus?: () => "ok" | "warming" | "degraded" | undefined;
@@ -422,6 +431,7 @@ export function attachStatusBarModule(
 		const syncFragments = options.collectSyncBarrierFragments ? await options.collectSyncBarrierFragments() : [];
 
 		const activeRun = options.getActiveTaskRun?.();
+		const taint = options.getTaintState?.();
 		const built = buildAgentStatusWithBudget({
 			now,
 			lastUserInteractionAt: prevUserInteractionAt,
@@ -430,11 +440,14 @@ export function attachStatusBarModule(
 				? {
 						runId: activeRun.runId,
 						status: activeRun.status,
-						tainted: activeRun.tainted,
-						taintedSources: activeRun.taintedSources,
+						tainted: taint ? taint.tainted : activeRun.tainted,
+						taintedSources: taint ? taint.sources : activeRun.taintedSources,
 					}
 				: undefined,
+			tainted: taint?.tainted,
+			taintedSources: taint?.sources,
 			dockerSandboxEnabled: runtime.config.flags.dockerSandbox,
+			sidecarEnabled: runtime.config.flags.sidecar,
 			intentStatus: options.getIntentStatus?.(),
 			memoryReadOnlyBanner: options.getMemoryReadOnlyBanner?.(),
 			syncFragments,

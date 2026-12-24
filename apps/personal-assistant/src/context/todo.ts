@@ -52,11 +52,21 @@ export interface VerifyCmdExecutionResult {
 	output: string;
 	timedOut?: boolean;
 	headlessDenied?: boolean;
+	aborted?: boolean;
+	rejectedByUser?: boolean;
+	securityBlocked?: boolean;
 }
 
 export type VerifyCmdExecutor = (
 	command: string,
-	options: { cwd: string; timeoutMs: number; hasUI: boolean; dockerSandboxEnabled: boolean },
+	options: {
+		cwd: string;
+		timeoutMs: number;
+		hasUI: boolean;
+		dockerSandboxEnabled: boolean;
+		todoId?: string;
+		signal?: AbortSignal;
+	},
 ) => Promise<VerifyCmdExecutionResult> | VerifyCmdExecutionResult;
 
 export const TODO_WIDGET_KEY = "assistant-todos";
@@ -326,11 +336,17 @@ export class TodoStore {
 			const prevExisting = this.items.find((x) => x.taskId === nextTaskId && x.id === id);
 			let status: TodoStatus = raw.status ?? prevExisting?.status ?? "pending";
 			const verify = raw.verify ?? prevExisting?.verify;
-			const verifyCmd = raw.verify_cmd?.trim() || prevExisting?.verify_cmd;
-			let verified: boolean | undefined = prevExisting?.verified;
-			let verifiedBy = prevExisting?.verified_by;
+			const nextVerifyCmd = raw.verify_cmd?.trim();
+			const verifyCmdChanged =
+				nextVerifyCmd !== undefined &&
+				prevExisting?.verify_cmd !== undefined &&
+				nextVerifyCmd !== prevExisting.verify_cmd;
+			const verifyCmd = nextVerifyCmd || prevExisting?.verify_cmd;
+			// Editing an existing item's `verify_cmd` clears prior `verified: true` to force re-verification (Section 1.4).
+			let verified: boolean | undefined = verifyCmdChanged ? false : prevExisting?.verified;
+			let verifiedBy = verifyCmdChanged ? undefined : prevExisting?.verified_by;
 			let completedAtUserTurn = prevExisting?.completedAtUserTurn;
-			let verifiedAtWriteSeq = prevExisting?.verifiedAtWriteSeq;
+			let verifiedAtWriteSeq = verifyCmdChanged ? undefined : prevExisting?.verifiedAtWriteSeq;
 			let cancelReason = raw.cancel_reason?.trim() || prevExisting?.cancel_reason;
 			let cancelledBy = prevExisting?.cancelled_by;
 
@@ -356,6 +372,7 @@ export class TodoStore {
 							timeoutMs: options.timeoutMs ?? 60_000,
 							hasUI: options.hasUI ?? true,
 							dockerSandboxEnabled: options.dockerSandboxEnabled ?? false,
+							todoId: id,
 						});
 						if (execRes.exitCode === 0) {
 							verified = true;
@@ -363,7 +380,7 @@ export class TodoStore {
 							verifiedAtWriteSeq = this.workspaceWriteSeq;
 							completedAtUserTurn = this.userTurnCounter;
 						} else {
-							status = execRes.headlessDenied ? "completed" : "in_progress";
+							status = "in_progress";
 							verified = false;
 							verifiedBy = undefined;
 							verifyFailures.push({
@@ -527,6 +544,7 @@ export class TodoStore {
 				timeoutMs: options.timeoutMs ?? 60_000,
 				hasUI: options.hasUI ?? true,
 				dockerSandboxEnabled: options.dockerSandboxEnabled ?? false,
+				todoId: target.id,
 			});
 			if (res.exitCode === 0) {
 				target.status = "completed";
@@ -537,7 +555,7 @@ export class TodoStore {
 				target.updatedAt = ts;
 				return { item: { ...target } };
 			}
-			target.status = res.headlessDenied ? "completed" : "in_progress";
+			target.status = "in_progress";
 			target.verified = false;
 			target.verified_by = undefined;
 			target.updatedAt = ts;
@@ -606,10 +624,17 @@ export class TodoStore {
 		hasUI?: boolean;
 		dockerSandboxEnabled?: boolean;
 		executor?: VerifyCmdExecutor;
-	}): Promise<Array<{ id: string; exitCode: number; output: string }>> {
+		signal?: AbortSignal;
+	}): Promise<Array<{ id: string; exitCode: number; output: string; aborted?: boolean; headlessDenied?: boolean }>> {
 		if (!this.activeTaskId) return [];
 		const execFn = options.executor ?? defaultHostVerifyCmdExecutor;
-		const regressions: Array<{ id: string; exitCode: number; output: string }> = [];
+		const regressions: Array<{
+			id: string;
+			exitCode: number;
+			output: string;
+			aborted?: boolean;
+			headlessDenied?: boolean;
+		}> = [];
 
 		for (const item of this.items) {
 			if (
@@ -625,15 +650,24 @@ export class TodoStore {
 					timeoutMs: options.timeoutMs ?? 60_000,
 					hasUI: options.hasUI ?? true,
 					dockerSandboxEnabled: options.dockerSandboxEnabled ?? false,
+					todoId: item.id,
+					signal: options.signal,
 				});
 				if (res.exitCode === 0) {
 					item.verifiedAtWriteSeq = this.workspaceWriteSeq;
 				} else {
-					item.status = res.headlessDenied ? "completed" : "in_progress";
+					item.status = "in_progress";
 					item.verified = false;
 					item.verified_by = undefined;
 					item.updatedAt = new Date().toISOString();
-					regressions.push({ id: item.id, exitCode: res.exitCode, output: res.output });
+					regressions.push({
+						id: item.id,
+						exitCode: res.exitCode,
+						output: res.output,
+						aborted: res.aborted,
+						headlessDenied: res.headlessDenied,
+					});
+					if (res.aborted) break;
 				}
 			}
 		}
@@ -726,7 +760,10 @@ export function attachTodoModule(
 	pi.on("tool_result", (event) => {
 		if (
 			!event.isError &&
-			(event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_note_changeset")
+			(event.toolName === "write" ||
+				event.toolName === "edit" ||
+				event.toolName === "fs_manage" ||
+				event.toolName === "apply_note_changeset")
 		) {
 			store.notifyWorkspaceWrite();
 		}
@@ -738,6 +775,7 @@ export function attachTodoModule(
 		description:
 			"维护多步任务进度与交付验收条件（合并 criteria / verify='code'|'human' / verify_cmd）：标为 completed 时 Harness 会当场同步运行 verify_cmd 验证。",
 		promptSnippet: "维护多步任务的 TODO 进度与 verify_cmd 确定性验收条件",
+		executionMode: "sequential",
 		parameters: TodoToolParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const timeoutMs = runtime.config.runtime.verifyCmdTimeoutSec * 1000;

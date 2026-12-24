@@ -43,7 +43,7 @@ function createApprovalCtx(approve: boolean, sessionId = "sess-evolve") {
 		sessionId,
 		ui: {
 			async select() {
-				return approve ? "批准执行 (Approve)" : "拒绝 (Reject)";
+				return approve ? "[Y] 批准执行 (Approve Once)" : "[N] 拒绝本次操作 (Reject)";
 			},
 			async input() {
 				return approve ? "" : "暂不合入";

@@ -259,7 +259,10 @@ describe("M5 Windows Docker sandbox boundaries & path mapping", () => {
 		});
 
 		const bashTool = harness.getTool("bash");
-		const { ctx: rejectCtx } = createMockCtx({ cwd: runtime.workspace.root, selectAnswer: "拒绝 (Reject)" });
+		const { ctx: rejectCtx } = createMockCtx({
+			cwd: runtime.workspace.root,
+			selectAnswer: "[N] 拒绝本次操作 (Reject)",
+		});
 		const rejected = await bashTool.execute(
 			"b1",
 			{ command: "curl https://example.com", allow_network: true },
@@ -270,7 +273,10 @@ describe("M5 Windows Docker sandbox boundaries & path mapping", () => {
 		expect(rejected.content[0].type === "text" ? rejected.content[0].text : "").toContain("已被用户拒绝");
 		expect(capturedRunArgs).toHaveLength(0);
 
-		const { ctx: approveCtx } = createMockCtx({ cwd: runtime.workspace.root, selectAnswer: "批准执行 (Approve)" });
+		const { ctx: approveCtx } = createMockCtx({
+			cwd: runtime.workspace.root,
+			selectAnswer: "[Y] 批准执行 (Approve Once)",
+		});
 		await bashTool.execute(
 			"b2",
 			{ command: "curl https://example.com", allow_network: true },
@@ -522,12 +528,18 @@ describe("M5 /doctor diagnostics and /promote-skill crystallization", () => {
 		attachPromoteSkillCommand(harness.pi, runtime, hitl);
 
 		// Reject -> must not write files.
-		const { ctx: rejectCtx } = createMockCtx({ cwd: runtime.workspace.root, selectAnswer: "拒绝 (Reject)" });
+		const { ctx: rejectCtx } = createMockCtx({
+			cwd: runtime.workspace.root,
+			selectAnswer: "[N] 拒绝本次操作 (Reject)",
+		});
 		await harness.runCommand("promote-skill", `finance-csv-clean ${scriptPath} 清洗月度报表`, rejectCtx);
 		expect(existsSync(draft.targetSkillMdPath)).toBe(false);
 
 		// Approve -> writes both SKILL.md and scripts/clean_finance.py.
-		const { ctx: approveCtx } = createMockCtx({ cwd: runtime.workspace.root, selectAnswer: "批准执行 (Approve)" });
+		const { ctx: approveCtx } = createMockCtx({
+			cwd: runtime.workspace.root,
+			selectAnswer: "[Y] 批准执行 (Approve Once)",
+		});
 		await harness.runCommand("promote-skill", `finance-csv-clean ${scriptPath} 清洗月度报表`, approveCtx);
 		expect(existsSync(draft.targetSkillMdPath)).toBe(true);
 		expect(existsSync(draft.targetScriptPath)).toBe(true);

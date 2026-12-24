@@ -206,19 +206,19 @@ export async function runSetupImport(
 	const warnings = [...syncSummary.warnings];
 	if (!pyStatus.available) {
 		warnings.push(
-			"未检测到 python3 + pymupdf（pip install pymupdf），PDF 文件已标记 skipped_missing_parser 暂跳，安装后运行 /reindex 即可自动补建。",
+			"未检测到真实 Python 3 + pymupdf（已排除 WindowsApps 商店空桩，优先探测 py -3；pip install pymupdf），PDF 解析已暂跳，安装后运行 /reindex 即可自动补建。",
 		);
 	}
 	if (!dockerIsolated) {
 		warnings.push(
-			"安全边界告知：当前未启用/未检测到 Docker Desktop 沙箱，降级至宿主机受控执行的数据处理脚本【不具备网络隔离能力】（每次执行仍需人工确认）。",
+			"安全边界告知：当前未启用/未检测到 Docker Desktop 沙箱，降级至宿主机 Git Bash 受控执行的命令/脚本【具备宿主机联网与当前 Windows 用户本地文件系统读写权限，无容器隔离】。仅严格只读单命令白名单免审批；其余执行须人工确认，按脚本免审批严格绑定 (run_id, normalized_cwd, script_file_sha256)。",
 		);
 	}
 
 	const summaryLines = [
 		`[/setup 冷启动与首次导入报告 (${resumedFromCheckpoint ? "断点续建" : "全新初始化"})]`,
 		`- 四区目录与 knowledge/ Git 仓库: 已就绪 (branch=${wsInit.gitBranch ?? "main"}, pymupdf=${pyStatus.available ? "就绪" : "未安装"})`,
-		`- 沙箱网络隔离状态: ${dockerIsolated ? "Docker 容器禁网隔离已就绪 (--network=none)" : "⚠️ 无 Docker 宿主机降级模式（脚本不具备网络隔离，执行前强制人工确认）"}`,
+		`- 沙箱隔离状态: ${dockerIsolated ? "Docker 容器禁网隔离已就绪 (--network=none, .git:ro)" : "⚠️ 无 Docker 宿主机降级模式（具网络与当前用户本地文件读写权限，无容器隔离；严格只读单命令白名单外强制人工确认，按脚本豁免绑定 run_id+cwd+sha256）"}`,
 		`- 白名单索引结果: 入库 ${syncSummary.indexedFiles} | 跳过已完成 ${syncSummary.skippedFiles} | 失败 ${syncSummary.failedFiles} | 不支持格式 ${preflight.unsupportedFiles.length} | 待续建剩余 ${syncSummary.remainingUnindexedFiles}`,
 		`- 当前知识库总分块: ${syncSummary.totalChunks} (已补算向量 ${syncSummary.embeddedChunks})`,
 		...(syncSummary.scannedPdfNotices.length > 0
@@ -338,7 +338,7 @@ export function attachSetupCommand(pi: ExtensionAPI, deps: AttachSetupCommandDep
 				`- DeepSeek 凭据: ${hasDeepSeekKey ? "已就绪" : "未录入（对话前需 /credentials set）"}`,
 				`- 本地 Ollama: ${ollamaHealth.reachable && missingOllamaModels.length === 0 ? "双模型已就绪" : "降级模式（检索退回纯 FTS5，稍后补装模型无需重设工作区）"}`,
 				`- 白名单扫描 (notes/ + experience/ + raw_docs/): 共 ${preflight.totalFiles} 个文件（可索引 ${preflight.supportedFiles}，不支持 ${preflight.unsupportedFiles.length}，PDF=${preflight.pdfCount}，图片=${preflight.imageNotesCount}），预估 ~${preflight.estimatedMinutes} 分钟`,
-				`- 执行沙箱边界: ${dockerOk ? "Docker Desktop 在线（支持 --network=none 禁网隔离）" : "⚠️ 未检测到 Docker Desktop — 宿主机降级执行脚本【不具备网络隔离能力】，每次执行将强制人工确认"}`,
+				`- 执行沙箱边界: ${dockerOk ? "Docker Desktop 在线（支持 --network=none 与 .git:ro 隔离）" : "⚠️ 未检测到 Docker Desktop — 宿主机降级执行【具网络与当前 Windows 用户本地文件读写权限，无容器隔离】；仅严格只读单命令白名单免审，按脚本豁免绑定 (run_id, normalized_cwd, script_file_sha256)"}`,
 				"- 云端数据外发通道透明清单 (PA-SEC-07):",
 				...channels.map((c) => `  * ${c.channel} [${c.providerSummary}]: ${c.outboundDataDescription}`),
 			].join("\n");

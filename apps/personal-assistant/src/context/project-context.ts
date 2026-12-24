@@ -6,7 +6,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import {
 	type ExtensionAPI,
-	getAgentDir,
 	loadSkillsFromDir,
 	ProjectTrustStore,
 	parseFrontmatter,
@@ -14,7 +13,7 @@ import {
 	type Skill,
 	stripFrontmatter,
 } from "@earendil-works/pi-coding-agent";
-import type { AssistantConfig } from "../config.ts";
+import { type AssistantConfig, getAssistantPiAgentDir } from "../config.ts";
 import { AssistantError } from "../errors.ts";
 import { findGitRoot, isSubpathOrEqual, normalizeWindowsPath } from "../runtime/path-utils.ts";
 import type { WorkspacePaths } from "../workspace.ts";
@@ -130,8 +129,8 @@ export interface TrustedAgentsLoadResult {
 /**
  * Determine whether `cwd` is explicitly trusted for `AGENTS.md` and project `.pi/skills` / `.agents/skills` injection:
  * - `assistant-workspace` (and its subdirectories) is trusted by default.
- * - All external directories MUST have `ProjectTrustStore.get(cwd) === true` (or `get(gitRoot) === true`) in `~/.pi/agent/trust.json`
- *   (NEVER calling `ctx.isProjectTrusted()`, which defaults to true when `.pi/` is absent!).
+ * - All external directories MUST have `ProjectTrustStore.get(cwd) === true` (or `get(gitRoot) === true`) in
+ *   isolated `%APPDATA%\pi-assistant\pi-agent\trust.json` (NEVER `~/.pi/agent/trust.json`, and NEVER calling `ctx.isProjectTrusted()`!).
  */
 export function isDirectoryExplicitlyTrusted(
 	cwd: string,
@@ -143,7 +142,7 @@ export function isDirectoryExplicitlyTrusted(
 	if (isSubpathOrEqual(normCwd, normWs)) {
 		return true;
 	}
-	const store = trustStore ?? new ProjectTrustStore(getAgentDir());
+	const store = trustStore ?? new ProjectTrustStore(getAssistantPiAgentDir());
 	if (store.get(resolve(cwd)) === true) {
 		return true;
 	}

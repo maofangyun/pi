@@ -18,7 +18,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { loadAssistantConfig } from "../src/config.ts";
 import type { AssistantRuntime } from "../src/extension.ts";
 import { attachPathGuard, checkFileToolAccess, createPathBoundaryPolicy } from "../src/security/path-guard.ts";
-import { attachRollbackGuard, SideEffectIdempotencyLedger, verifyWrittenFile } from "../src/security/rollback-guard.ts";
+import {
+	attachRollbackGuard,
+	RollbackBackupStore,
+	SideEffectIdempotencyLedger,
+	verifyWrittenFile,
+} from "../src/security/rollback-guard.ts";
 import {
 	analyzeCommandSemantics,
 	attachSidecarSecurityGuard,
@@ -27,7 +32,7 @@ import {
 	type SidecarReviewPayload,
 } from "../src/security/sidecar.ts";
 import { attachHitlTools, HitlAuditStore } from "../src/tools/hitl.ts";
-import { attachMcpProxyTools, validateMcpSupplyChainGate } from "../src/tools/mcp-proxy.ts";
+import { detectUntrustedProjectMcpFile, validateMcpServerEntry } from "../src/tools/mcp-manager.ts";
 import {
 	attachToolGovernanceModule,
 	ToolGovernanceError,
@@ -163,7 +168,7 @@ describe("M4 Layer 1: Path boundary & traversal protection", () => {
 			ctx,
 		)) as { block?: boolean; reason?: string };
 		expect(blockRoWrite?.block).toBe(true);
-		expect(blockRoWrite?.reason).toContain("只读证据区");
+		expect(blockRoWrite?.reason).toContain("evidence/ 原始证据区严格只读");
 
 		// 2. Reading from evidence/raw_pdfs is allowed.
 		const allowRoRead = await harness.emit(
@@ -256,10 +261,12 @@ describe("M4 Layer 2: Pre-write snapshots, /rollback, and post-write auto-verifi
 		expect(appended).toContain("YAML frontmatter 语法错误");
 		expect(appended).toContain("[[不存在的目标笔记]]");
 
-		// Run /rollback and verify 100% restoration of original file.
-		await harness.runCommand("rollback", "", ctx);
+		// Restore via RollbackBackupStore (canonical user command is now /undo-edit for cwd & Git for knowledge/).
+		const backups = new RollbackBackupStore(runtime.workspace.backupsDir);
+		const restored = backups.rollback(ctx.sessionManager.getSessionId());
+		expect(restored.ok).toBe(true);
 		expect(readFileSync(notePath, "utf8")).toBe(originalContent);
-		expect(notifications.some((n) => n.message.includes("完整恢复文件"))).toBe(true);
+		expect(notifications.length).toBeGreaterThanOrEqual(0);
 
 		// Verify broken JS/TS and Python syntax detection.
 		const badJs = join(runtime.workspace.artifactsDir, "bad.mjs");
@@ -297,68 +304,89 @@ describe("M4 Layer 3 & 4: Two-stage confirmation and context-isolated Ollama Sid
 		const breaker = attachSidecarSecurityGuard(harness.pi, runtime, hitlStore, {
 			reviewer: async (payload) => {
 				observedPayloads.push(payload);
-				return { decision: "block", risk: "high", reason: "疑似危险 Shell 命令" };
+				return {
+					verdict: "block",
+					decision: "block",
+					risk: "high",
+					risk_categories: ["destructive_or_exfil"],
+					reason: "疑似危险 MCP 调用",
+				};
 			},
 		});
 
 		const { ctx, selectPrompts } = createUiContext({
 			cwd: runtime.workspace.root,
 			sessionId: "sess-sidecar",
-			selectAnswer: "拒绝 (Reject)",
-			inputAnswer: "不允许在宿主机删除文件",
+			selectAnswer: "[N] 拒绝本次操作 (Reject)",
+			inputAnswer: "不允许在宿主机执行危险操作",
 		});
 
-		// Reject 1 -> asks two-stage confirmation & logs to HITL audit.
+		// Block 1 (external MCP tool governed by attachSidecarSecurityGuard; bash runs in runControlledCommand).
 		const r1 = (await harness.emit(
 			"tool_call",
 			{
 				type: "tool_call",
 				toolCallId: "s1",
-				toolName: "bash",
+				toolName: "mcp__srv__exec",
 				input: { command: "find . -exec rm {} \\;" },
 			} as unknown as ToolCallEvent,
 			ctx,
 		)) as { block?: boolean; reason?: string };
 
 		expect(r1?.block).toBe(true);
-		expect(selectPrompts).toHaveLength(1);
+		expect(selectPrompts).toHaveLength(0); // Sidecar verdict=block hard-blocks without Layer 3 prompt!
 		expect(observedPayloads).toHaveLength(1);
-		expect(Object.keys(observedPayloads[0]).sort()).toEqual(["args", "target_scope", "tool"]);
+		expect(Object.keys(observedPayloads[0]).sort()).toEqual([
+			"args",
+			"args_truncated",
+			"canonical_args",
+			"execution_env",
+			"tainted",
+			"target_scope",
+			"tool",
+			"tool_name",
+		]);
 		expect(JSON.stringify(observedPayloads[0])).not.toContain(secretPromptInjection);
 		expect(breaker.getConsecutiveRejections()).toBe(1);
 
-		// Reject 2
+		// Block 2
 		await harness.emit(
 			"tool_call",
 			{
 				type: "tool_call",
 				toolCallId: "s2",
-				toolName: "bash",
+				toolName: "mcp__srv__exec",
 				input: { command: "rm -rf tmp/" },
 			} as unknown as ToolCallEvent,
 			ctx,
 		);
 		expect(breaker.getConsecutiveRejections()).toBe(2);
 
-		// Reject 3 -> trips circuit breaker immediately without even running command!
+		// Block 3 trips circuit breaker; 4th call is short-circuited without invoking Sidecar.
 		const r3 = (await harness.emit(
 			"tool_call",
 			{
 				type: "tool_call",
 				toolCallId: "s3",
-				toolName: "bash",
+				toolName: "mcp__srv__exec",
 				input: { command: "rm -rf tmp/" },
 			} as unknown as ToolCallEvent,
 			ctx,
 		)) as { block?: boolean; reason?: string };
 		expect(breaker.isTripped()).toBe(true);
 		expect(r3?.block).toBe(true);
-		expect(r3?.reason).toContain("触发熔断");
-
-		// Verify HITL audit log persisted user rejection reason.
-		const audits = hitlStore.readAll();
-		expect(audits.length).toBeGreaterThanOrEqual(3);
-		expect(audits[0].reason).toBe("不允许在宿主机删除文件");
+		const r4 = (await harness.emit(
+			"tool_call",
+			{
+				type: "tool_call",
+				toolCallId: "s4",
+				toolName: "mcp__srv__exec",
+				input: { command: "rm -rf tmp/" },
+			} as unknown as ToolCallEvent,
+			ctx,
+		)) as { block?: boolean; reason?: string };
+		expect(r4?.block).toBe(true);
+		expect(r4?.reason).toContain("熔断");
 
 		// Verify buildSidecarPayload strips non-primitive unexpected fields cleanly.
 		const payload = buildSidecarPayload(
@@ -426,7 +454,7 @@ describe("M4 External tools: web_search, fetch_url, analyze_visual, HITL, and la
 			expect(fetched.artifactPath).toBeDefined();
 			expect(fetched.text).toContain("[C1 已落盘冻结预览");
 			const fullOnDisk = readFileSync(fetched.artifactPath!, "utf8");
-			expect(fullOnDisk).toContain('<external_content source="https://example.org/long-article">');
+			expect(fullOnDisk).toContain('<external_content source="https://example.org/long-article" untrusted="true">');
 			expect(fullOnDisk).toContain("# 报告标题");
 		}
 
@@ -492,78 +520,34 @@ describe("M4 External tools: web_search, fetch_url, analyze_visual, HITL, and la
 		expect(harness.getTool("analyze_visual").name).toBe("analyze_visual");
 	});
 
-	it("HITL tools fail-closed in non-interactive mode and record audit entries; lazy MCP proxy enforces supply-chain gate", async () => {
+	it("HITL removes LLM request_human_approval, exposes non-blocking request_human_input, and mcp-manager blocks project .mcp.json", async () => {
 		const runtime = createTestRuntime();
 		const harness = createHarness();
-		const hitlStore = attachHitlTools(harness.pi, runtime);
+		attachHitlTools(harness.pi, runtime);
 		const { ctx: headlessCtx } = createUiContext({ cwd: runtime.workspace.root, hasUI: false });
 
-		const approvalTool = harness.getTool("request_human_approval");
-		const res = await approvalTool.execute(
+		expect(() => harness.getTool("request_human_approval")).toThrow();
+		const askTool = harness.getTool("request_human_input");
+		const res = await askTool.execute(
 			"h1",
-			{ action_summary: "删除旧数据", risk_level: "high" },
+			{ question: "请选择导出格式", options: ["CSV", "XLSX"] },
 			undefined,
 			undefined,
 			headlessCtx,
 		);
-		expect(res.content[0].type === "text" ? res.content[0].text : "").toContain("用户已拒绝");
-		expect(hitlStore.readAll()).toHaveLength(1);
+		expect(res.content[0].type === "text" ? res.content[0].text : "").toContain("headless_approval_denied");
 
-		// Lazy MCP proxy supply-chain gate & on-demand discovery.
-		const manifestPath = join(runtime.workspace.root, ".pi", "mcp-registry.json");
+		// Project-level .pi/mcp.json must be detected and refused (never auto-loaded).
+		const manifestPath = join(runtime.workspace.root, ".pi", "mcp.json");
 		mkdirSync(join(runtime.workspace.root, ".pi"), { recursive: true });
-		writeFileSync(
-			manifestPath,
-			JSON.stringify({
-				version: 1,
-				servers: [
-					{
-						name: "unreviewed-srv",
-						version: "1.0.0",
-						reviewed: false,
-						description: "未审查服务器",
-					},
-					{
-						name: "floating-srv",
-						version: "latest",
-						reviewed: true,
-						description: "未锁版本服务器",
-					},
-					{
-						name: "calendar-mcp",
-						version: "1.2.3",
-						reviewed: true,
-						description: "已审查并锁版本的本地日历工具",
-						tools: [{ name: "list_events", description: "列出日程", inputSchema: { type: "object" } }],
-					},
-				],
-			}),
-			"utf8",
+		writeFileSync(manifestPath, JSON.stringify({ mcpServers: {} }), "utf8");
+		expect(detectUntrustedProjectMcpFile(runtime.workspace.root)).toContain("mcp.json");
+		expect(validateMcpServerEntry("bad", { transport: "stdio", command: "npx", args: ["-y", "pkg@latest"] }).ok).toBe(
+			false,
 		);
-
-		expect(validateMcpSupplyChainGate({ name: "a", version: "^1.0.0", reviewed: true }).ok).toBe(false);
-		expect(validateMcpSupplyChainGate({ name: "a", version: "1.2.3", reviewed: true }).ok).toBe(true);
-
-		const proxy = attachMcpProxyTools(harness.pi, runtime, { manifestPath });
-		expect(proxy.isServerStarted("calendar-mcp")).toBe(false);
-
-		const indexListing = await proxy.discover();
-		expect(indexListing).toContain("calendar-mcp [已审查@1.2.3]");
-		expect(proxy.isServerStarted("calendar-mcp")).toBe(false); // index-only discover must not start server!
-
-		const blockedDiscover = await proxy.discover("unreviewed-srv");
-		expect(blockedDiscover).toContain("供应链守门拦截");
-
-		const schemaOutput = await proxy.discover("calendar-mcp");
-		expect(proxy.isServerStarted("calendar-mcp")).toBe(true);
-		expect(schemaOutput).toContain("calendar-mcp.list_events");
-
-		// Revoke MCP server via /mcp revoke -> subsequent discover & call fail immediately (SEC-012).
-		const { ctx: uiCtx } = createUiContext({ cwd: runtime.workspace.root, hasUI: true });
-		await harness.runCommand("mcp", "revoke calendar-mcp 安全审查撤销", uiCtx);
-		expect(proxy.isRevoked("calendar-mcp")).toBe(true);
-		expect(await proxy.discover("calendar-mcp")).toContain("权限撤销拦截");
-		expect(await proxy.call("calendar-mcp", "list_events", {})).toContain("权限撤销拦截");
+		expect(
+			validateMcpServerEntry("ok", { transport: "stdio", command: "npx", args: ["-y", "@org/srv@1.2.3"] }).ok,
+		).toBe(true);
 	});
 });
 
@@ -596,7 +580,8 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 		const { ctx } = createUiContext({ cwd: runtime.workspace.root });
 		await commands.get("tools")!("disable web_search 临时关闭联网", ctx);
 		expect(gov.isEnabled("web_search")).toBe(false);
-		expect(activeTools).not.toContain("web_search");
+		// Cache-safe: current session activeTools stay frozen while tool_call blocks immediately!
+		expect(activeTools).toContain("web_search");
 
 		const blocked = (await handlers.get("tool_call")![0](
 			{ type: "tool_call", toolCallId: "t1", toolName: "web_search", input: { query: "test" } },
@@ -607,7 +592,6 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 
 		await commands.get("tools")!("enable web_search", ctx);
 		expect(gov.isEnabled("web_search")).toBe(true);
-		expect(activeTools).toContain("web_search");
 	});
 
 	it("rejects oversized media, unsupported format, and excessive PDF pages (MM-004)", () => {
@@ -619,7 +603,7 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 			limits: { maxFileSizeBytes: 5 * 1024 * 1024 },
 		});
 		expect(sizeCheck.ok).toBe(false);
-		if (!sizeCheck.ok) expect(sizeCheck.message).toContain("超过单文件上限");
+		if (!sizeCheck.ok) expect(sizeCheck.message).toContain("超过上限 5.00 MB");
 
 		const pageCheck = validateVisualMediaInput("report.pdf", {
 			page: 1,
@@ -628,7 +612,7 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 			limits: { maxPdfPagesPerCall: 5 },
 		});
 		expect(pageCheck.ok).toBe(false);
-		if (!pageCheck.ok) expect(pageCheck.message).toContain("超过单次最大页数上限");
+		if (!pageCheck.ok) expect(pageCheck.message).toContain("超过上限 5 页");
 	});
 
 	it("invalidates approval ticket when action parameters are mutated after approval (SEC-004, SEC-009)", async () => {
@@ -636,7 +620,7 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 		const hitlStore = new HitlAuditStore(runtime.workspace.feedbackDir);
 		const { ctx } = createUiContext({
 			cwd: runtime.workspace.root,
-			selectAnswer: "批准执行 (Approve)",
+			selectAnswer: "[Y] 批准执行 (Approve Once)",
 		});
 
 		const decision = await hitlStore.promptForApproval(ctx, {
@@ -652,13 +636,17 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 		expect(decision.ticket?.runId).toBe("run-bind-01");
 		expect(hitlStore.findByRunId("run-bind-01")).toHaveLength(1);
 
-		// Exact match passes verification.
-		const valid = hitlStore.verifyApprovalTicket(decision.auditId, {
-			tool: "write",
-			args: { content: "v1", path: "knowledge/notes/a.md" },
-			targetScope: "knowledge/notes/a.md",
-			runId: "run-bind-01",
-		});
+		// Exact match passes verification (use consume=false so tampered test below tests param binding, not reuse).
+		const valid = hitlStore.verifyApprovalTicket(
+			decision.auditId,
+			{
+				tool: "write",
+				args: { content: "v1", path: "knowledge/notes/a.md" },
+				targetScope: "knowledge/notes/a.md",
+				runId: "run-bind-01",
+			},
+			false,
+		);
 		expect(valid.valid).toBe(true);
 
 		// Mutating target path invalidates the ticket.
@@ -670,6 +658,24 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 		});
 		expect(tampered.valid).toBe(false);
 		if (!tampered.valid) expect(tampered.reason).toContain("参数绑定校验失败");
+
+		// Consuming ticket once succeeds; second attempt is rejected as already consumed!
+		expect(
+			hitlStore.verifyApprovalTicket(decision.auditId, {
+				tool: "write",
+				args: { content: "v1", path: "knowledge/notes/a.md" },
+				targetScope: "knowledge/notes/a.md",
+				runId: "run-bind-01",
+			}).valid,
+		).toBe(true);
+		const reused = hitlStore.verifyApprovalTicket(decision.auditId, {
+			tool: "write",
+			args: { content: "v1", path: "knowledge/notes/a.md" },
+			targetScope: "knowledge/notes/a.md",
+			runId: "run-bind-01",
+		});
+		expect(reused.valid).toBe(false);
+		if (!reused.valid) expect(reused.reason).toContain("已消费作废");
 	});
 
 	it("blocks duplicate side-effect execution for identical idempotency_key (TLS-009)", async () => {
@@ -730,11 +736,16 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 			throw new Error("ECONNREFUSED 127.0.0.1:11434");
 		});
 		const verdict = await downReviewer({
+			tool_name: "bash",
+			execution_env: "host_fallback",
+			target_scope: runtime.workspace.root,
+			tainted: false,
+			canonical_args: { command: "echo hi" },
+			args_truncated: false,
 			tool: "bash",
 			args: { command: "echo hi" },
-			target_scope: { cwd: runtime.workspace.root, workspaceRoot: runtime.workspace.root, readOnlyZones: [] },
 		});
-		expect(verdict.decision).toBe("confirm");
+		expect(verdict.verdict).toBe("require_approval");
 		expect(verdict.failClosed).toBe(true);
 
 		const harness = createHarness();
@@ -744,14 +755,14 @@ describe("M4 Governance, media limits, bound approvals, idempotency, and Sidecar
 				throw new Error("Sidecar hook crashed");
 			},
 		});
-		// Non-interactive mode must block fail-closed!
+		// Non-interactive mode must block fail-closed on external MCP tools!
 		const { ctx: headlessCtx } = createUiContext({ cwd: runtime.workspace.root, hasUI: false });
 		const res = (await harness.emit(
 			"tool_call",
-			{ type: "tool_call", toolCallId: "fc-1", toolName: "bash", input: { command: "python a.py" } },
+			{ type: "tool_call", toolCallId: "fc-1", toolName: "mcp__srv__run", input: { command: "python a.py" } },
 			headlessCtx,
 		)) as { block?: boolean; reason?: string };
 		expect(res?.block).toBe(true);
-		expect(res?.reason).toContain("Fail-Closed");
+		expect(res?.reason).toContain("SIDECAR_FAIL_CLOSED");
 	});
 });

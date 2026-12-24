@@ -1324,7 +1324,7 @@ describe("M3.3 1A + [1B] Hybrid RAG, Immediate Post-Write FTS5 Sync, Note Change
 				dockerAvailable: false,
 			});
 			expect(setupRep.workspaceInitialized).toBe(true);
-			expect(setupRep.warnings.some((w) => w.includes("不具备网络隔离能力"))).toBe(true);
+			expect(setupRep.warnings.some((w) => w.includes("无容器隔离"))).toBe(true);
 		} finally {
 			kdb.close();
 			writerLock.releaseOnShutdown("quit");

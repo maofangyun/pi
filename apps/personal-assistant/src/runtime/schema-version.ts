@@ -14,7 +14,9 @@ export type SchemaEntityKind =
 	| "index_meta"
 	| "parsed_cache"
 	| "index_manifest"
-	| "cost_ledger";
+	| "cost_ledger"
+	| "tool_idempotency_ledger"
+	| "mcp_snapshot";
 
 export const CURRENT_SCHEMA_VERSIONS: Readonly<Record<SchemaEntityKind, number>> = {
 	config: 1,
@@ -29,6 +31,8 @@ export const CURRENT_SCHEMA_VERSIONS: Readonly<Record<SchemaEntityKind, number>>
 	parsed_cache: 1,
 	index_manifest: 2,
 	cost_ledger: 1,
+	tool_idempotency_ledger: 1,
+	mcp_snapshot: 1,
 };
 
 export interface IndexEmbeddingSignature {

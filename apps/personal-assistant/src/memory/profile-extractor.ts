@@ -203,7 +203,13 @@ export function collectUnreviewedM1TurnsFromBranch(
 		} else if (msg.role === "assistant") {
 			for (const blk of msg.content) {
 				if (blk.type === "toolCall") {
-					if (EXTERNAL_SOURCE_TOOLS.has(blk.name) || blk.name.startsWith("mcp__")) {
+					const argsObj = blk.arguments as Record<string, unknown> | undefined;
+					if (
+						EXTERNAL_SOURCE_TOOLS.has(blk.name) ||
+						blk.name.startsWith("mcp__") ||
+						(blk.name === "clipboard" && argsObj?.action === "read") ||
+						blk.name === "clipboard_read"
+					) {
 						currentTurnUsedExternalTool = true;
 					}
 				}
@@ -219,7 +225,16 @@ export function collectUnreviewedM1TurnsFromBranch(
 				lastAssistantHadExternal = currentTurnUsedExternalTool || Boolean(aMeta?.hasExternalSource);
 			}
 		} else if (msg.role === "toolResult") {
-			if (EXTERNAL_SOURCE_TOOLS.has(msg.toolName) || msg.toolName.startsWith("mcp__")) {
+			const isClipboardRead =
+				msg.toolName === "clipboard_read" ||
+				(msg.toolName === "clipboard" && (msg.details as { action?: string } | undefined)?.action === "read");
+			const isOutOfBoundsRead = Boolean((msg.details as { outOfBoundsRead?: boolean } | undefined)?.outOfBoundsRead);
+			if (
+				EXTERNAL_SOURCE_TOOLS.has(msg.toolName) ||
+				msg.toolName.startsWith("mcp__") ||
+				isClipboardRead ||
+				isOutOfBoundsRead
+			) {
 				currentTurnUsedExternalTool = true;
 				lastAssistantHadExternal = true;
 			}

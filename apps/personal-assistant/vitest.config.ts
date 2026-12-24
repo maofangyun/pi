@@ -10,6 +10,7 @@ export default mergeConfig(
 		test: {
 			globals: true,
 			environment: "node",
+			include: ["test/**/*.test.ts"],
 			testTimeout: 30000,
 			env: { PI_OFFLINE: "1" },
 			unstubEnvs: true,
@@ -18,6 +19,8 @@ export default mergeConfig(
 		},
 		resolve: {
 			alias: [
+				{ find: /^timers\/promises$/, replacement: "node:timers/promises" },
+				{ find: /^@earendil-works\/pi-mcp$/, replacement: workspaceSourcePaths.mcpIndex },
 				{ find: /^@earendil-works\/pi-coding-agent$/, replacement: workspaceSourcePaths.codingAgentIndex },
 				{ find: /^@earendil-works\/pi-agent-core$/, replacement: workspaceSourcePaths.agentIndex },
 				{ find: /^@earendil-works\/pi-ai$/, replacement: workspaceSourcePaths.aiIndex },

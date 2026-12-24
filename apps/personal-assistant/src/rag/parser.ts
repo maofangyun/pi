@@ -12,7 +12,11 @@ import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { AssistantError } from "../errors.ts";
+import { buildPythonCandidates, detectPythonPymupdfRuntime } from "../runtime/python-runtime.ts";
 import { stripCredentialsFromEnv } from "../secrets/credential-store.ts";
+
+export { detectPythonPymupdfRuntime };
+
 import type { CloudOcrPageInvoker, OcrCacheStore } from "./ocr-cache.ts";
 
 export type KnowledgeDocType = "note" | "raw_doc" | "experience";
@@ -388,24 +392,6 @@ export function parseMarkdownOrTextContent(params: {
 	};
 }
 
-/** Check whether local `python3` (or `python`) + `pymupdf` (`import fitz`) is available on this Windows host. */
-export function detectPythonPymupdfRuntime(): { available: boolean; pythonBin: string | null; versionInfo?: string } {
-	for (const bin of ["python3", "python"]) {
-		try {
-			const out = execFileSync(bin, ["-c", "import fitz; print(fitz.__doc__ or 'pymupdf-ok')"], {
-				encoding: "utf8",
-				timeout: 5000,
-				env: stripCredentialsFromEnv(process.env),
-				stdio: ["ignore", "pipe", "pipe"],
-			}).trim();
-			return { available: true, pythonBin: bin, versionInfo: out.split(/\r?\n/)[0] };
-		} catch {
-			// Try next candidate
-		}
-	}
-	return { available: false, pythonBin: null };
-}
-
 /**
  * Parse a workspace file into `ParseWorkspaceFileOutcome` handling 1A MD/TXT/PDF and `[1B]` DOCX/PPTX/HTML/EPUB/Images + OCR cache!
  */
@@ -688,12 +674,14 @@ async function parsePdfWithGradingAndOcr(params: {
 
 function invokePythonPdfScript(pdfPath: string, options?: PdfExtractOptions): RawPdfPayload {
 	const scriptPath = resolveBundledScript("parse_pdf.py");
-	const bins = options?.pythonBin ? [options.pythonBin] : ["python3", "python"];
+	const candidates = options?.pythonBin
+		? [{ command: options.pythonBin, argsPrefix: [] as string[], label: options.pythonBin }]
+		: buildPythonCandidates();
 	let lastErr: unknown;
 
-	for (const bin of bins) {
+	for (const candidate of candidates) {
 		try {
-			const stdout = execFileSync(bin, [scriptPath, pdfPath], {
+			const stdout = execFileSync(candidate.command, [...candidate.argsPrefix, scriptPath, pdfPath], {
 				encoding: "utf8",
 				timeout: options?.timeoutMs ?? 60_000,
 				maxBuffer: 32 * 1024 * 1024,

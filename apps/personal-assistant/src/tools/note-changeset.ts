@@ -645,6 +645,7 @@ export function attachNoteChangesetModule(
 			"在单仓无分支（main）下新建、修改或批量整理个人笔记（knowledge/notes/）与行动经验（knowledge/experience/）：notes/ 单轮新建 <=3 篇免弹窗直写，修改已有笔记、超 3 篇批量新建或任何 experience/*.md 变更均展示 Diff 汇总审批，锁 base_sha256 防 TOCTOU 覆盖，写后自动刷新 _index.md、同步 FTS5 并提交 Git。",
 		promptSnippet:
 			"受控新建/修改/批量整理 knowledge/notes/ 笔记与 experience/ 行动经验（含 TOCTOU 保护与即时索引同步）",
+		executionMode: "sequential",
 		parameters: ApplyNoteChangesetParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const res = await controller.executeChangeset(params.operations, params.commitMessage, ctx);

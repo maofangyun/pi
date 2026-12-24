@@ -15,6 +15,7 @@ export interface StaticPrefixSegmentBreakdown {
 	memoryTocTokens: number;
 	agentsMdTokens: number;
 	skillsCatalogTokens: number;
+	mcpCatalogTokens?: number;
 	totalTokens: number;
 	softBudgetTokens: number;
 	overBudget: boolean;
@@ -94,6 +95,7 @@ export function computeStaticPrefixBreakdown(params: {
 	memoryTocBlock: string;
 	agentsMdBlock: string;
 	skills: readonly Pick<Skill, "name" | "description" | "filePath">[];
+	mcpCatalogBlock?: string;
 	softBudgetTokens?: number;
 }): StaticPrefixSegmentBreakdown {
 	const softBudgetTokens = params.softBudgetTokens ?? 6000;
@@ -112,9 +114,15 @@ export function computeStaticPrefixBreakdown(params: {
 			? params.skills.map((s) => `- ${s.name}: ${s.description} (${s.filePath})`).join("\n")
 			: "";
 	const skillsCatalogTokens = skillsText ? estimateTextTokens(`<skills>\n${skillsText}\n</skills>`) : 0;
+	const mcpCatalogTokens = params.mcpCatalogBlock ? estimateTextTokens(params.mcpCatalogBlock) : 0;
 
 	const totalTokens =
-		coreInstructionsTokens + userProfileTokens + memoryTocTokens + agentsMdTokens + skillsCatalogTokens;
+		coreInstructionsTokens +
+		userProfileTokens +
+		memoryTocTokens +
+		agentsMdTokens +
+		skillsCatalogTokens +
+		mcpCatalogTokens;
 
 	return {
 		coreInstructionsTokens,
@@ -122,6 +130,7 @@ export function computeStaticPrefixBreakdown(params: {
 		memoryTocTokens,
 		agentsMdTokens,
 		skillsCatalogTokens,
+		...(mcpCatalogTokens > 0 ? { mcpCatalogTokens } : {}),
 		totalTokens,
 		softBudgetTokens,
 		overBudget: totalTokens > softBudgetTokens,
@@ -161,6 +170,7 @@ export interface AttachSystemPromptOptions {
 	getProjectKey?: () => string | null;
 	getFrozenAgentsMd?: () => string;
 	getResolvedSkills?: () => readonly Skill[];
+	getMcpCapabilityCatalog?: () => string;
 }
 
 export interface AttachedSystemPromptController {
@@ -184,6 +194,7 @@ export function attachSystemPromptModule(
 	let frozenPreamble = "";
 	let frozenUserProfile = "";
 	let frozenMemoryToc = "";
+	let frozenMcpCatalog = "";
 	let latestBreakdown: StaticPrefixSegmentBreakdown = {
 		coreInstructionsTokens: 0,
 		userProfileTokens: 0,
@@ -224,12 +235,15 @@ export function attachSystemPromptModule(
 				? options.compileMemoryToc(projectKey, locked.memoryTocMaxItems, locked.memoryTocMaxTokens).trim()
 				: "";
 
+		frozenMcpCatalog = options.getMcpCapabilityCatalog?.().trim() ?? "";
+
 		latestBreakdown = computeStaticPrefixBreakdown({
 			preamble: frozenPreamble,
 			userProfileBlock: frozenUserProfile,
 			memoryTocBlock: frozenMemoryToc,
 			agentsMdBlock: options.getFrozenAgentsMd?.() ?? "",
 			skills: options.getResolvedSkills?.() ?? [],
+			mcpCatalogBlock: frozenMcpCatalog,
 			softBudgetTokens: locked.staticPrefixSoftBudgetTokens,
 		});
 
@@ -261,6 +275,11 @@ export function attachSystemPromptModule(
 			event.systemPromptOptions.sections.memory_toc = frozenMemoryToc;
 		} else {
 			delete event.systemPromptOptions.sections.memory_toc;
+		}
+		if (frozenMcpCatalog.length > 0) {
+			event.systemPromptOptions.sections.mcp_capabilities = frozenMcpCatalog;
+		} else {
+			delete event.systemPromptOptions.sections.mcp_capabilities;
 		}
 	});
 

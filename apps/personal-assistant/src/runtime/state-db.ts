@@ -104,6 +104,64 @@ export interface DistillWatermarkRow {
 	updatedAt: string;
 }
 
+export type ToolIdempotencyStatus = "in_flight" | "succeeded" | "failed" | "uncertain";
+
+export interface ToolIdempotencyLedgerRow {
+	runId: string;
+	toolCallId: string;
+	toolName: string;
+	argsSha256: string;
+	expectedAfterSha256: string | null;
+	status: ToolIdempotencyStatus;
+	resultRef: string | null;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface ApprovalAuditRow {
+	ticketId: string;
+	schemaVersion: number;
+	runId: string;
+	sessionId: string;
+	policyVersion: string;
+	toolName: string;
+	targetScope: string;
+	canonicalArgsSha256: string;
+	triggerSource: string;
+	decision: string;
+	userReason: string | null;
+	waitDurationMs: number;
+	preStateSha256: string | null;
+	commandPreview: string | null;
+	affectedPathsJson: string | null;
+	createdAt: string;
+}
+
+export interface McpSnapshotRow {
+	serverName: string;
+	schemaVersion: number;
+	version: string;
+	transport: string;
+	description: string;
+	schemaSha256: string;
+	toolsJson: string;
+	searchKeywordsJson: string;
+	trustedReadOnly: boolean;
+	reviewedAt: string;
+	revokedAt: string | null;
+	revokedReason: string | null;
+	updatedAt: string;
+}
+
+export interface McpToolPermissionRow {
+	serverName: string;
+	toolName: string;
+	riskLevel: "readonly" | "reversible_write" | "high_impact";
+	sidecarPolicy: "skip" | "conditional" | "always";
+	originalSchemaSha256: string;
+	updatedAt: string;
+}
+
 const STATE_DB_DDL = `
 CREATE TABLE IF NOT EXISTS sessions (
 	session_id    TEXT PRIMARY KEY,
@@ -222,6 +280,66 @@ CREATE TABLE IF NOT EXISTS hook_script_hashes (
 	script_path TEXT PRIMARY KEY,
 	sha256      TEXT NOT NULL,
 	approved_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_idempotency_ledger (
+	run_id                TEXT NOT NULL,
+	tool_call_id          TEXT NOT NULL,
+	tool_name             TEXT NOT NULL,
+	args_sha256           TEXT NOT NULL,
+	expected_after_sha256 TEXT,
+	status                TEXT NOT NULL,
+	result_ref            TEXT,
+	created_at            TEXT NOT NULL,
+	updated_at            TEXT NOT NULL,
+	PRIMARY KEY (run_id, tool_call_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_idempotency_status ON tool_idempotency_ledger(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS approval_audits (
+	ticket_id             TEXT PRIMARY KEY,
+	schema_version        INTEGER NOT NULL DEFAULT 1,
+	run_id                TEXT NOT NULL,
+	session_id            TEXT NOT NULL,
+	policy_version        TEXT NOT NULL,
+	tool_name             TEXT NOT NULL,
+	target_scope          TEXT NOT NULL,
+	canonical_args_sha256 TEXT NOT NULL,
+	trigger_source        TEXT NOT NULL,
+	decision              TEXT NOT NULL,
+	user_reason           TEXT,
+	wait_duration_ms      INTEGER NOT NULL DEFAULT 0,
+	pre_state_sha256      TEXT,
+	command_preview       TEXT,
+	affected_paths_json   TEXT,
+	created_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approval_audits_run ON approval_audits(run_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS mcp_snapshots (
+	server_name          TEXT PRIMARY KEY,
+	schema_version       INTEGER NOT NULL DEFAULT 1,
+	version              TEXT NOT NULL,
+	transport            TEXT NOT NULL,
+	description          TEXT NOT NULL DEFAULT '',
+	schema_sha256        TEXT NOT NULL,
+	tools_json           TEXT NOT NULL,
+	search_keywords_json TEXT NOT NULL DEFAULT '[]',
+	trusted_read_only    INTEGER NOT NULL DEFAULT 0,
+	reviewed_at          TEXT NOT NULL,
+	revoked_at           TEXT,
+	revoked_reason       TEXT,
+	updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_tool_permissions (
+	server_name            TEXT NOT NULL,
+	tool_name              TEXT NOT NULL,
+	risk_level             TEXT NOT NULL,
+	sidecar_policy         TEXT NOT NULL,
+	original_schema_sha256 TEXT NOT NULL,
+	updated_at             TEXT NOT NULL,
+	PRIMARY KEY (server_name, tool_name)
 );
 `;
 
@@ -440,10 +558,22 @@ export class StateDatabase {
 		}));
 	}
 
-	/** Cascade-clean session records in state.sqlite on `/sessions delete` while preserving candidates & mutations! */
+	/** Cascade-clean session records in state.sqlite on `/sessions delete` while preserving candidates, mutations & approval_audits! */
 	deleteSessionStateRecords(sessionId: string): void {
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
+			// Delete tool_idempotency_ledger & legacy idempotency_ledger rows tied to this session's runs;
+			// STRICTLY preserve approval_audits (Section 2.1 cross-session audit ledger).
+			this.db
+				.prepare(
+					`DELETE FROM tool_idempotency_ledger WHERE run_id IN (SELECT run_id FROM task_runs WHERE session_id = ?)`,
+				)
+				.run(sessionId);
+			this.db
+				.prepare(
+					`DELETE FROM idempotency_ledger WHERE run_id IN (SELECT run_id FROM task_runs WHERE session_id = ?)`,
+				)
+				.run(sessionId);
 			this.db.prepare(`DELETE FROM active_sessions WHERE session_id = ?`).run(sessionId);
 			this.db.prepare(`DELETE FROM task_runs WHERE session_id = ?`).run(sessionId);
 			this.db.prepare(`DELETE FROM distill_jobs WHERE session_id = ?`).run(sessionId);
@@ -1001,6 +1131,243 @@ export class StateDatabase {
 			)
 			.run(key, runId, toolName, resultSummary ?? null, nowIso);
 	}
+
+	// -------------------------------------------------------------------------
+	// 7. Ch4 `tool_idempotency_ledger`, `approval_audits`, & MCP Snapshot Tables
+	// -------------------------------------------------------------------------
+
+	upsertToolIdempotency(input: {
+		runId: string;
+		toolCallId: string;
+		toolName: string;
+		argsSha256: string;
+		expectedAfterSha256?: string | null;
+		status: ToolIdempotencyStatus;
+		resultRef?: string | null;
+		now?: string;
+	}): ToolIdempotencyLedgerRow {
+		const now = input.now ?? new Date().toISOString();
+		this.db
+			.prepare(
+				`INSERT INTO tool_idempotency_ledger(
+					run_id, tool_call_id, tool_name, args_sha256, expected_after_sha256, status, result_ref, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(run_id, tool_call_id) DO UPDATE SET
+					expected_after_sha256 = COALESCE(excluded.expected_after_sha256, tool_idempotency_ledger.expected_after_sha256),
+					status = excluded.status,
+					result_ref = COALESCE(excluded.result_ref, tool_idempotency_ledger.result_ref),
+					updated_at = excluded.updated_at`,
+			)
+			.run(
+				input.runId,
+				input.toolCallId,
+				input.toolName,
+				input.argsSha256,
+				input.expectedAfterSha256 ?? null,
+				input.status,
+				input.resultRef ?? null,
+				now,
+				now,
+			);
+		return this.getToolIdempotency(input.runId, input.toolCallId)!;
+	}
+
+	getToolIdempotency(runId: string, toolCallId: string): ToolIdempotencyLedgerRow | undefined {
+		const raw = this.db
+			.prepare(`SELECT * FROM tool_idempotency_ledger WHERE run_id = ? AND tool_call_id = ?`)
+			.get(runId, toolCallId) as Record<string, unknown> | undefined;
+		return raw ? mapToolIdempotencyRow(raw) : undefined;
+	}
+
+	listToolIdempotencyByRun(runId: string): ToolIdempotencyLedgerRow[] {
+		const rows = this.db
+			.prepare(`SELECT * FROM tool_idempotency_ledger WHERE run_id = ? ORDER BY created_at ASC`)
+			.all(runId) as Array<Record<string, unknown>>;
+		return rows.map(mapToolIdempotencyRow);
+	}
+
+	/** On startup/recovery, convert crashed `in_flight` side-effect rows to `uncertain` (NEVER auto-replay). */
+	convergeInFlightIdempotencyToUncertain(runId?: string, nowIso = new Date().toISOString()): number {
+		const res = runId
+			? this.db
+					.prepare(
+						`UPDATE tool_idempotency_ledger SET status = 'uncertain', updated_at = ? WHERE status = 'in_flight' AND run_id = ?`,
+					)
+					.run(nowIso, runId)
+			: this.db
+					.prepare(
+						`UPDATE tool_idempotency_ledger SET status = 'uncertain', updated_at = ? WHERE status = 'in_flight'`,
+					)
+					.run(nowIso);
+		return Number(res.changes);
+	}
+
+	/** Prune old `tool_idempotency_ledger` rows past retention cutoff (preserving active `uncertain` rows). */
+	pruneToolIdempotencyOlderThan(cutoffIso: string): number {
+		const res = this.db
+			.prepare(`DELETE FROM tool_idempotency_ledger WHERE status IN ('succeeded', 'failed') AND updated_at < ?`)
+			.run(cutoffIso);
+		return Number(res.changes);
+	}
+
+	insertApprovalAudit(row: ApprovalAuditRow): void {
+		this.db
+			.prepare(
+				`INSERT OR REPLACE INTO approval_audits(
+					ticket_id, schema_version, run_id, session_id, policy_version, tool_name, target_scope,
+					canonical_args_sha256, trigger_source, decision, user_reason, wait_duration_ms,
+					pre_state_sha256, command_preview, affected_paths_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				row.ticketId,
+				row.schemaVersion,
+				row.runId,
+				row.sessionId,
+				row.policyVersion,
+				row.toolName,
+				row.targetScope,
+				row.canonicalArgsSha256,
+				row.triggerSource,
+				row.decision,
+				row.userReason,
+				row.waitDurationMs,
+				row.preStateSha256,
+				row.commandPreview,
+				row.affectedPathsJson,
+				row.createdAt,
+			);
+	}
+
+	getApprovalAudit(ticketId: string): ApprovalAuditRow | undefined {
+		const raw = this.db.prepare(`SELECT * FROM approval_audits WHERE ticket_id = ?`).get(ticketId) as
+			| Record<string, unknown>
+			| undefined;
+		return raw ? mapApprovalAuditRow(raw) : undefined;
+	}
+
+	listApprovalAuditsByRun(runId: string): ApprovalAuditRow[] {
+		const rows = this.db
+			.prepare(`SELECT * FROM approval_audits WHERE run_id = ? ORDER BY created_at ASC`)
+			.all(runId) as Array<Record<string, unknown>>;
+		return rows.map(mapApprovalAuditRow);
+	}
+
+	listAllApprovalAudits(limit = 500): ApprovalAuditRow[] {
+		const rows = this.db
+			.prepare(`SELECT * FROM approval_audits ORDER BY created_at DESC LIMIT ?`)
+			.all(limit) as Array<Record<string, unknown>>;
+		return rows.map(mapApprovalAuditRow).reverse();
+	}
+
+	upsertMcpSnapshot(row: McpSnapshotRow): void {
+		this.db
+			.prepare(
+				`INSERT INTO mcp_snapshots(
+					server_name, schema_version, version, transport, description, schema_sha256,
+					tools_json, search_keywords_json, trusted_read_only, reviewed_at, revoked_at, revoked_reason, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(server_name) DO UPDATE SET
+					schema_version = excluded.schema_version,
+					version = excluded.version,
+					transport = excluded.transport,
+					description = excluded.description,
+					schema_sha256 = excluded.schema_sha256,
+					tools_json = excluded.tools_json,
+					search_keywords_json = excluded.search_keywords_json,
+					trusted_read_only = excluded.trusted_read_only,
+					reviewed_at = excluded.reviewed_at,
+					revoked_at = excluded.revoked_at,
+					revoked_reason = excluded.revoked_reason,
+					updated_at = excluded.updated_at`,
+			)
+			.run(
+				row.serverName,
+				row.schemaVersion,
+				row.version,
+				row.transport,
+				row.description,
+				row.schemaSha256,
+				row.toolsJson,
+				row.searchKeywordsJson,
+				row.trustedReadOnly ? 1 : 0,
+				row.reviewedAt,
+				row.revokedAt,
+				row.revokedReason,
+				row.updatedAt,
+			);
+	}
+
+	getMcpSnapshot(serverName: string): McpSnapshotRow | undefined {
+		const raw = this.db.prepare(`SELECT * FROM mcp_snapshots WHERE server_name = ?`).get(serverName) as
+			| Record<string, unknown>
+			| undefined;
+		return raw ? mapMcpSnapshotRow(raw) : undefined;
+	}
+
+	listMcpSnapshots(): McpSnapshotRow[] {
+		const rows = this.db.prepare(`SELECT * FROM mcp_snapshots ORDER BY server_name ASC`).all() as Array<
+			Record<string, unknown>
+		>;
+		return rows.map(mapMcpSnapshotRow);
+	}
+
+	markMcpSnapshotRevoked(serverName: string, reason: string, nowIso = new Date().toISOString()): boolean {
+		const res = this.db
+			.prepare(`UPDATE mcp_snapshots SET revoked_at = ?, revoked_reason = ?, updated_at = ? WHERE server_name = ?`)
+			.run(nowIso, reason, nowIso, serverName);
+		return Number(res.changes) > 0;
+	}
+
+	upsertMcpToolPermission(row: McpToolPermissionRow): void {
+		this.db
+			.prepare(
+				`INSERT INTO mcp_tool_permissions(
+					server_name, tool_name, risk_level, sidecar_policy, original_schema_sha256, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(server_name, tool_name) DO UPDATE SET
+					risk_level = excluded.risk_level,
+					sidecar_policy = excluded.sidecar_policy,
+					original_schema_sha256 = excluded.original_schema_sha256,
+					updated_at = excluded.updated_at`,
+			)
+			.run(row.serverName, row.toolName, row.riskLevel, row.sidecarPolicy, row.originalSchemaSha256, row.updatedAt);
+	}
+
+	getMcpToolPermission(serverName: string, toolName: string): McpToolPermissionRow | undefined {
+		const raw = this.db
+			.prepare(`SELECT * FROM mcp_tool_permissions WHERE server_name = ? AND tool_name = ?`)
+			.get(serverName, toolName) as Record<string, unknown> | undefined;
+		return raw ? mapMcpToolPermissionRow(raw) : undefined;
+	}
+
+	listMcpToolPermissions(serverName?: string): McpToolPermissionRow[] {
+		const rows = serverName
+			? (this.db
+					.prepare(`SELECT * FROM mcp_tool_permissions WHERE server_name = ? ORDER BY tool_name ASC`)
+					.all(serverName) as Array<Record<string, unknown>>)
+			: (this.db
+					.prepare(`SELECT * FROM mcp_tool_permissions ORDER BY server_name ASC, tool_name ASC`)
+					.all() as Array<Record<string, unknown>>);
+		return rows.map(mapMcpToolPermissionRow);
+	}
+
+	/** Reset any manually lowered MCP tool permission back to `high_impact + always` when its schema changed! */
+	resetMcpToolPermissionToHighImpact(
+		serverName: string,
+		toolName: string,
+		newSchemaSha256: string,
+		nowIso = new Date().toISOString(),
+	): void {
+		this.upsertMcpToolPermission({
+			serverName,
+			toolName,
+			riskLevel: "high_impact",
+			sidecarPolicy: "always",
+			originalSchemaSha256: newSchemaSha256,
+			updatedAt: nowIso,
+		});
+	}
 }
 
 /**
@@ -1238,5 +1605,69 @@ function mapMutationRow(raw: Record<string, unknown>): ProfileMutationRow {
 		implicitCorrection: Number(raw.implicit_correction ?? 0) === 1,
 		undoneAt: typeof raw.undone_at === "string" ? raw.undone_at : null,
 		createdAt: String(raw.created_at),
+	};
+}
+
+function mapToolIdempotencyRow(raw: Record<string, unknown>): ToolIdempotencyLedgerRow {
+	return {
+		runId: String(raw.run_id),
+		toolCallId: String(raw.tool_call_id),
+		toolName: String(raw.tool_name),
+		argsSha256: String(raw.args_sha256),
+		expectedAfterSha256: typeof raw.expected_after_sha256 === "string" ? raw.expected_after_sha256 : null,
+		status: raw.status as ToolIdempotencyStatus,
+		resultRef: typeof raw.result_ref === "string" ? raw.result_ref : null,
+		createdAt: String(raw.created_at),
+		updatedAt: String(raw.updated_at),
+	};
+}
+
+function mapApprovalAuditRow(raw: Record<string, unknown>): ApprovalAuditRow {
+	return {
+		ticketId: String(raw.ticket_id),
+		schemaVersion: Number(raw.schema_version ?? 1),
+		runId: String(raw.run_id),
+		sessionId: String(raw.session_id),
+		policyVersion: String(raw.policy_version),
+		toolName: String(raw.tool_name),
+		targetScope: String(raw.target_scope),
+		canonicalArgsSha256: String(raw.canonical_args_sha256),
+		triggerSource: String(raw.trigger_source),
+		decision: String(raw.decision),
+		userReason: typeof raw.user_reason === "string" ? raw.user_reason : null,
+		waitDurationMs: Number(raw.wait_duration_ms ?? 0),
+		preStateSha256: typeof raw.pre_state_sha256 === "string" ? raw.pre_state_sha256 : null,
+		commandPreview: typeof raw.command_preview === "string" ? raw.command_preview : null,
+		affectedPathsJson: typeof raw.affected_paths_json === "string" ? raw.affected_paths_json : null,
+		createdAt: String(raw.created_at),
+	};
+}
+
+function mapMcpSnapshotRow(raw: Record<string, unknown>): McpSnapshotRow {
+	return {
+		serverName: String(raw.server_name),
+		schemaVersion: Number(raw.schema_version ?? 1),
+		version: String(raw.version),
+		transport: String(raw.transport),
+		description: typeof raw.description === "string" ? raw.description : "",
+		schemaSha256: String(raw.schema_sha256),
+		toolsJson: String(raw.tools_json),
+		searchKeywordsJson: typeof raw.search_keywords_json === "string" ? raw.search_keywords_json : "[]",
+		trustedReadOnly: Number(raw.trusted_read_only ?? 0) === 1,
+		reviewedAt: String(raw.reviewed_at),
+		revokedAt: typeof raw.revoked_at === "string" ? raw.revoked_at : null,
+		revokedReason: typeof raw.revoked_reason === "string" ? raw.revoked_reason : null,
+		updatedAt: String(raw.updated_at),
+	};
+}
+
+function mapMcpToolPermissionRow(raw: Record<string, unknown>): McpToolPermissionRow {
+	return {
+		serverName: String(raw.server_name),
+		toolName: String(raw.tool_name),
+		riskLevel: raw.risk_level as McpToolPermissionRow["riskLevel"],
+		sidecarPolicy: raw.sidecar_policy as McpToolPermissionRow["sidecarPolicy"],
+		originalSchemaSha256: String(raw.original_schema_sha256),
+		updatedAt: String(raw.updated_at),
 	};
 }

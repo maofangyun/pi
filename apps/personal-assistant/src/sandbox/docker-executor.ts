@@ -218,6 +218,12 @@ export function buildDockerRunArgs(
 		`${hostEvidenceDir}:/evidence:ro`,
 	];
 
+	// Ch4/Ch5 defense-in-depth: overlay `.git` (dir or worktree pointer file) read-only inside /workspace!
+	const workspaceGitPath = resolve(config.taskWorkDir, ".git");
+	if (existsSync(workspaceGitPath)) {
+		args.push("-v", `${toDockerHostPath(workspaceGitPath, style)}:/workspace/.git:ro`);
+	}
+
 	// If user configured an external rawPdfsDir outside evidence/, mount it read-only as well.
 	const relRawPdf = relative(resolve(workspace.evidenceDir), resolve(workspace.rawPdfsDir));
 	if (relRawPdf.startsWith("..") || isAbsolute(relRawPdf)) {
@@ -342,7 +348,24 @@ export function formatDockerExecResult(result: DockerExecResult): string {
 	return parts.join("\n\n");
 }
 
-/** Override `bash` tool to route through Windows Docker sandbox when features.dockerSandbox is enabled. */
+export interface AttachDockerSandboxOptions {
+	sandboxConfig?: Partial<DockerSandboxConfig>;
+	runner?: DockerProcessRunner;
+	dockerBin?: string;
+	/** Optional unified command runner (`runControlledCommand`) for BOTH Docker and Git Bash host-fallback! */
+	controlledCommandRunner?: (req: {
+		command: string;
+		cwd: string;
+		timeoutMs?: number;
+		allowNetwork?: boolean;
+		triggerSource: string;
+		toolCallId?: string;
+		signal?: AbortSignal;
+		ctx?: Parameters<Parameters<ExtensionAPI["registerTool"]>[0]["execute"]>[4];
+	}) => Promise<{ ok: boolean; exitCode: number | null; output: string; timedOut?: boolean }>;
+}
+
+/** Override `bash` tool to route through unified `runControlledCommand` (Docker OR fail-closed Git Bash host-fallback). */
 export function attachDockerSandboxTool(
 	pi: ExtensionAPI,
 	runtime: AssistantRuntime,
@@ -354,22 +377,43 @@ export function attachDockerSandboxTool(
 		runner: options.runner,
 	});
 
-	if (!runtime.config.flags.dockerSandbox) {
+	if (!runtime.config.flags.dockerSandbox && !options.controlledCommandRunner) {
 		return executor;
 	}
 
 	pi.registerTool({
 		name: "bash",
-		label: "Docker Sandbox Bash",
-		description:
-			"在 Windows Docker 隔离沙箱容器内执行命令或 Python 数据处理脚本（/workspace 可写，/evidence 只读，默认 --network=none 断网，零宿主机凭据注入）。",
-		promptSnippet: "在 Docker 隔离沙箱内执行命令与 Python 脚本（默认断网、/evidence 只读）",
+		label: runtime.config.flags.dockerSandbox ? "Docker Sandbox Bash" : "Controlled Host Bash",
+		description: runtime.config.flags.dockerSandbox
+			? "在 Windows Docker 隔离沙箱容器内执行命令或 Python 数据处理脚本（/workspace 可写，/evidence 与 .git 只读，默认 --network=none 断网，零宿主机凭据注入）。"
+			: "在无 Docker 降级态通过受控 Git Bash 管线执行命令（强制层 4 Sidecar，具备宿主机联网与本地读写权限，非白名单操作需层 3 确认）。",
+		promptSnippet: "经统一安全管线执行命令与 Python 脚本",
+		executionMode: "sequential",
 		parameters: SandboxBashParams,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
+			if (options.controlledCommandRunner) {
+				const out = await options.controlledCommandRunner({
+					command: params.command,
+					cwd: ctx.cwd,
+					timeoutMs: params.timeout !== undefined ? params.timeout * 1000 : undefined,
+					allowNetwork: params.allow_network,
+					triggerSource: "bash",
+					toolCallId,
+					signal,
+					ctx,
+				});
+				return {
+					content: [{ type: "text", text: out.output }],
+					details: { exitCode: out.exitCode, timedOut: out.timedOut, ok: out.ok },
+				};
+			}
+
 			let allowNetwork = false;
 			if (params.allow_network) {
 				const decision = await hitlStore.promptForApproval(ctx, {
 					sessionId: ctx.sessionManager.getSessionId(),
+					tool: "bash",
+					targetScope: "host_network",
 					kind: "security_confirm",
 					actionSummary: "Docker 沙箱请求单次放行网络出口（关闭 --network=none）",
 					riskLevel: "high",
@@ -433,6 +477,7 @@ const defaultDockerProcessRunner: DockerProcessRunner = {
 				windowsHide: true,
 			});
 
+			const MAX_DOCKER_CAPTURE_BYTES = 10 * 1024 * 1024;
 			let stdout = "";
 			let stderr = "";
 			let timedOut = false;
@@ -460,10 +505,14 @@ const defaultDockerProcessRunner: DockerProcessRunner = {
 			child.stdout?.setEncoding("utf8");
 			child.stderr?.setEncoding("utf8");
 			child.stdout?.on("data", (chunk: string) => {
-				stdout += chunk;
+				if (stdout.length < MAX_DOCKER_CAPTURE_BYTES) {
+					stdout += chunk.slice(0, MAX_DOCKER_CAPTURE_BYTES - stdout.length);
+				}
 			});
 			child.stderr?.on("data", (chunk: string) => {
-				stderr += chunk;
+				if (stderr.length < MAX_DOCKER_CAPTURE_BYTES) {
+					stderr += chunk.slice(0, MAX_DOCKER_CAPTURE_BYTES - stderr.length);
+				}
 			});
 			child.on("error", (err) => {
 				stderr += `\nDocker spawn error: ${err.message}`;

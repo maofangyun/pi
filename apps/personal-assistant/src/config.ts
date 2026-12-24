@@ -84,6 +84,13 @@ export interface NetworkConfig {
 	noProxy: string[];
 	requestTimeoutMs: number;
 	maxRetries: number;
+	domainAllowlist: string[];
+	domainDenylist: string[];
+}
+
+export interface SecurityPolicyConfig {
+	extraReadDenyGlobs: string[];
+	trustedRawDocDirs: string[];
 }
 
 export interface RuntimeBudgetAndToolsConfig {
@@ -92,6 +99,7 @@ export interface RuntimeBudgetAndToolsConfig {
 	maxTokensPerRun: number;
 	maxCostCnyPerRun: number;
 	verifyCmdTimeoutSec: number;
+	pythonPath?: string;
 	disabledTools: string[];
 	logLevel: "debug" | "info" | "warn" | "error";
 	dailyLimitCny?: number;
@@ -155,6 +163,8 @@ export interface RetentionConfig {
 export interface MediaLimitsConfig {
 	allowedImageExtensions: string[];
 	allowPdf: boolean;
+	maxImageSizeBytes: number;
+	maxPdfSizeBytes: number;
 	maxFileSizeBytes: number;
 	maxPdfPagesPerCall: number;
 }
@@ -169,6 +179,28 @@ export interface EgressPolicyConfig {
 	denyDomains: string[];
 	maxParamLength: number;
 	maxBodyLength: number;
+	maxWebSearchQueryChars: number;
+	maxFetchUrlParamChars: number;
+	maxMcpPayloadBytes: number;
+	minHighEntropyLength: number;
+	minHighEntropyScore: number;
+	minPrivateChineseChars: number;
+	minPrivateAsciiChars: number;
+	maxScrollIndexBytes: number;
+}
+
+export interface McpServerConfigEntry {
+	transport: "stdio" | "http";
+	command?: string;
+	args?: string[];
+	url?: string;
+	env?: Record<string, string>;
+	credentialRefs?: Record<string, string>;
+	description?: string;
+	trustedReadOnly?: boolean;
+	version?: string;
+	searchKeywords?: string[];
+	cwd?: string;
 }
 
 export interface UserHookConfigEntry {
@@ -189,6 +221,7 @@ export type ToolExposureProfile = "minimal" | "standard" | "full";
 export interface ToolsExposureConfig {
 	exposureProfile: ToolExposureProfile;
 	profile: ToolExposureProfile;
+	disabled: string[];
 }
 
 export type OptionalApiProviderConfig = OptionalCloudEndpointConfig;
@@ -256,6 +289,7 @@ export interface AssistantConfig {
 		main: MainModelConfig;
 	};
 	network: NetworkConfig;
+	security: SecurityPolicyConfig;
 	runtime: RuntimeBudgetAndToolsConfig;
 	context: ContextPolicyConfig;
 	intentRouter: IntentRouterConfig;
@@ -265,6 +299,7 @@ export interface AssistantConfig {
 	media: MediaLimitsConfig;
 	egress: EgressPolicyConfig;
 	tools: ToolsExposureConfig;
+	mcpServers?: Record<string, McpServerConfigEntry>;
 	userHooks: UserHookConfigEntry[];
 	// Normalized views for M4-M9 modules
 	workspace: WorkspaceConfig;
@@ -438,6 +473,17 @@ const RawConfigFileSchema = Type.Object(
 					noProxy: Type.Optional(Type.Array(Type.String())),
 					requestTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600000 })),
 					maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 10 })),
+					domainAllowlist: Type.Optional(Type.Array(Type.String())),
+					domainDenylist: Type.Optional(Type.Array(Type.String())),
+				},
+				{ additionalProperties: false },
+			),
+		),
+		security: Type.Optional(
+			Type.Object(
+				{
+					extraReadDenyGlobs: Type.Optional(Type.Array(Type.String())),
+					trustedRawDocDirs: Type.Optional(Type.Array(Type.String())),
 				},
 				{ additionalProperties: false },
 			),
@@ -450,6 +496,7 @@ const RawConfigFileSchema = Type.Object(
 					maxTokensPerRun: Type.Optional(Type.Integer({ minimum: 1000 })),
 					maxCostCnyPerRun: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
 					verifyCmdTimeoutSec: Type.Optional(Type.Integer({ minimum: 1, maximum: 3600 })),
+					pythonPath: Type.Optional(Type.String({ minLength: 1 })),
 					disabledTools: Type.Optional(Type.Array(Type.String())),
 					logLevel: Type.Optional(
 						Type.Union([
@@ -556,6 +603,8 @@ const RawConfigFileSchema = Type.Object(
 				{
 					allowedImageExtensions: Type.Optional(Type.Array(Type.String())),
 					allowPdf: Type.Optional(Type.Boolean()),
+					maxImageSizeBytes: Type.Optional(Type.Integer({ minimum: 1024 })),
+					maxPdfSizeBytes: Type.Optional(Type.Integer({ minimum: 1024 })),
 					maxFileSizeBytes: Type.Optional(Type.Integer({ minimum: 1024 })),
 					maxPdfPagesPerCall: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
 				},
@@ -569,6 +618,14 @@ const RawConfigFileSchema = Type.Object(
 					blockedDomains: Type.Optional(Type.Array(Type.String())),
 					maxUrlLength: Type.Optional(Type.Integer({ minimum: 128 })),
 					maxBodyBytes: Type.Optional(Type.Integer({ minimum: 256 })),
+					maxWebSearchQueryChars: Type.Optional(Type.Integer({ minimum: 32, maximum: 4096 })),
+					maxFetchUrlParamChars: Type.Optional(Type.Integer({ minimum: 64, maximum: 8192 })),
+					maxMcpPayloadBytes: Type.Optional(Type.Integer({ minimum: 512, maximum: 131072 })),
+					minHighEntropyLength: Type.Optional(Type.Integer({ minimum: 16, maximum: 256 })),
+					minHighEntropyScore: Type.Optional(Type.Number({ minimum: 2.5, maximum: 8.0 })),
+					minPrivateChineseChars: Type.Optional(Type.Integer({ minimum: 6, maximum: 200 })),
+					minPrivateAsciiChars: Type.Optional(Type.Integer({ minimum: 12, maximum: 400 })),
+					maxScrollIndexBytes: Type.Optional(Type.Integer({ minimum: 16384, maximum: 16 * 1024 * 1024 })),
 				},
 				{ additionalProperties: false },
 			),
@@ -579,8 +636,30 @@ const RawConfigFileSchema = Type.Object(
 					exposureProfile: Type.Optional(
 						Type.Union([Type.Literal("minimal"), Type.Literal("standard"), Type.Literal("full")]),
 					),
+					disabled: Type.Optional(Type.Array(Type.String())),
 				},
 				{ additionalProperties: false },
+			),
+		),
+		mcpServers: Type.Optional(
+			Type.Record(
+				Type.String({ minLength: 1 }),
+				Type.Object(
+					{
+						transport: Type.Union([Type.Literal("stdio"), Type.Literal("http")]),
+						command: Type.Optional(Type.String({ minLength: 1 })),
+						args: Type.Optional(Type.Array(Type.String())),
+						url: Type.Optional(Type.String({ minLength: 1 })),
+						env: Type.Optional(Type.Record(Type.String(), Type.String())),
+						credentialRefs: Type.Optional(Type.Record(Type.String(), Type.String())),
+						description: Type.Optional(Type.String()),
+						trustedReadOnly: Type.Optional(Type.Boolean()),
+						version: Type.Optional(Type.String()),
+						searchKeywords: Type.Optional(Type.Array(Type.String())),
+						cwd: Type.Optional(Type.String()),
+					},
+					{ additionalProperties: false },
+				),
 			),
 		),
 		userHooks: Type.Optional(
@@ -651,26 +730,37 @@ export const DEFAULT_RETENTION_CONFIG: RetentionConfig = {
 };
 
 export const DEFAULT_MEDIA_LIMITS_CONFIG: MediaLimitsConfig = {
-	allowedImageExtensions: [".png", ".jpg", ".jpeg", ".webp"],
+	allowedImageExtensions: [".png", ".jpg", ".jpeg", ".webp", ".gif"],
 	allowPdf: true,
-	maxFileSizeBytes: 15 * 1024 * 1024,
-	maxPdfPagesPerCall: 5,
+	maxImageSizeBytes: 10 * 1024 * 1024,
+	maxPdfSizeBytes: 50 * 1024 * 1024,
+	maxFileSizeBytes: 10 * 1024 * 1024,
+	maxPdfPagesPerCall: 3,
 };
 
 export const DEFAULT_EGRESS_POLICY_CONFIG: EgressPolicyConfig = {
 	allowedDomains: [],
 	blockedDomains: ["localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254"],
 	maxUrlLength: 2048,
-	maxBodyBytes: 16 * 1024,
+	maxBodyBytes: 8 * 1024,
 	allowDomains: [],
 	denyDomains: ["localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254"],
-	maxParamLength: 2048,
-	maxBodyLength: 16 * 1024,
+	maxParamLength: 512,
+	maxBodyLength: 8 * 1024,
+	maxWebSearchQueryChars: 300,
+	maxFetchUrlParamChars: 512,
+	maxMcpPayloadBytes: 8 * 1024,
+	minHighEntropyLength: 32,
+	minHighEntropyScore: 4.5,
+	minPrivateChineseChars: 16,
+	minPrivateAsciiChars: 36,
+	maxScrollIndexBytes: 2 * 1024 * 1024,
 };
 
 export const DEFAULT_TOOLS_EXPOSURE_CONFIG: ToolsExposureConfig = {
-	exposureProfile: "standard",
-	profile: "standard",
+	exposureProfile: "full",
+	profile: "full",
+	disabled: [],
 };
 
 export const DEFAULT_BUDGET_CONFIG: BudgetConfig = {
@@ -686,14 +776,31 @@ export function assertConfigHasNoPlaintextKeys(obj: Record<string, unknown>, fil
 	assertNoPlaintextSecretsInObject(obj, filePath, "");
 }
 
-/** Resolve the default system global config path (%APPDATA%\pi-assistant\assistant.config.json). */
-export function getDefaultGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+/** Resolve the system global assistant config directory (%APPDATA%\pi-assistant on Windows). */
+export function getAssistantConfigDir(env: NodeJS.ProcessEnv = process.env): string {
 	if (process.platform === "win32") {
 		const appData = env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming");
-		return join(appData, "pi-assistant", "assistant.config.json");
+		return join(appData, "pi-assistant");
 	}
 	const configHome = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
-	return join(configHome, "pi-assistant", "assistant.config.json");
+	return join(configHome, "pi-assistant");
+}
+
+/** Resolve the isolated `pi` agentDir for personal-assistant (%APPDATA%\pi-assistant\pi-agent). */
+export function getAssistantPiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+	const override = env.PI_ASSISTANT_AGENT_DIR?.trim();
+	if (override) return resolve(override);
+	return join(getAssistantConfigDir(env), "pi-agent");
+}
+
+/** Resolve the sole global MCP configuration path (%APPDATA%\pi-assistant\mcp.json). */
+export function getGlobalMcpConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	return join(getAssistantConfigDir(env), "mcp.json");
+}
+
+/** Resolve the default system global config path (%APPDATA%\pi-assistant\assistant.config.json). */
+export function getDefaultGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	return join(getAssistantConfigDir(env), "assistant.config.json");
 }
 
 /** Resolve the default workspace root when none is configured yet. */
@@ -835,12 +942,15 @@ function assertNoPlaintextSecretsInObject(node: unknown, filePath: string, pathP
 }
 
 /**
- * Enforce Workspace Config Forbidden-Override Redlines (Section 1.6):
+ * Enforce Workspace Config Forbidden-Override Redlines (Section 1.6 & 4.2.3 & 4.4.3):
  * Workspace-level `<ws>/assistant.config.json` MUST NOT override:
  * 1. `workspacePath` / `workspace.workspaceDir` (prevents self-referential redirect loop)
  * 2. `credentialsPath` (credential storage path)
- * 3. Core security baseline switches (`flags.sidecar = false`, `flags.dockerSandbox = false` weakening)
- * 4. Cloud model `baseUrl` (`models.primary.baseUrl`, `models.main.baseUrl`, `models.asyncCloud.baseUrl`, `models.rerank.baseUrl`, `models.vision.baseUrl`, `models.judge.baseUrl`, `models.search.baseUrl`)
+ * 3. Core security baseline switches (`flags.sidecar`, `flags.dockerSandbox`)
+ * 4. Cloud model `baseUrl`
+ * 5. `mcpServers` definitions / `trustedReadOnly` (global config / mcp.json only)
+ * 6. `network.domainAllowlist` / `egress.allowedDomains` (global config only)
+ * 7. `security.extraReadDenyGlobs` / `security.trustedRawDocDirs` (global config only)
  */
 function assertWorkspaceOverrideAllowed(wsConfig: RawConfigFile, wsFilePath: string): void {
 	if (wsConfig.workspacePath !== undefined || wsConfig.workspace?.workspaceDir !== undefined) {
@@ -862,6 +972,32 @@ function assertWorkspaceOverrideAllowed(wsConfig: RawConfigFile, wsFilePath: str
 			{ filePath: wsFilePath, fieldPath: field },
 		);
 	}
+	if (wsConfig.mcpServers !== undefined) {
+		throw new AssistantConfigError(
+			`工作区配置越权（${wsFilePath}）：严禁在工作区级配置中定义 mcpServers 或 trustedReadOnly（仅限全局配置 / mcp.json）。`,
+			{ filePath: wsFilePath, fieldPath: "mcpServers" },
+		);
+	}
+	if (wsConfig.network?.domainAllowlist !== undefined || wsConfig.egress?.allowedDomains !== undefined) {
+		const field =
+			wsConfig.network?.domainAllowlist !== undefined ? "network.domainAllowlist" : "egress.allowedDomains";
+		throw new AssistantConfigError(
+			`工作区配置越权（${wsFilePath}）：严禁在工作区级配置中覆写域名白名单 "${field}"（仅允许全局配置，工作区仅可追加黑名单）。`,
+			{ filePath: wsFilePath, fieldPath: field },
+		);
+	}
+	if (wsConfig.security?.extraReadDenyGlobs !== undefined) {
+		throw new AssistantConfigError(
+			`工作区配置越权（${wsFilePath}）：严禁在工作区级配置中覆写 security.extraReadDenyGlobs。`,
+			{ filePath: wsFilePath, fieldPath: "security.extraReadDenyGlobs" },
+		);
+	}
+	if (wsConfig.security?.trustedRawDocDirs !== undefined) {
+		throw new AssistantConfigError(
+			`工作区配置越权（${wsFilePath}）：严禁在工作区级配置中覆写 security.trustedRawDocDirs（防工作区自授免 taint 权限）。`,
+			{ filePath: wsFilePath, fieldPath: "security.trustedRawDocDirs" },
+		);
+	}
 	const cloudBaseUrlChecks: Array<[string, string | undefined]> = [
 		["models.primary.baseUrl", wsConfig.models?.primary?.baseUrl],
 		["models.main.baseUrl", wsConfig.models?.main?.baseUrl],
@@ -881,6 +1017,74 @@ function assertWorkspaceOverrideAllowed(wsConfig: RawConfigFile, wsFilePath: str
 	}
 }
 
+const OVERBROAD_PUBLIC_SUFFIXES = new Set([
+	"com",
+	"net",
+	"org",
+	"cn",
+	"io",
+	"co",
+	"ai",
+	"dev",
+	"app",
+	"gov",
+	"edu",
+	"github.io",
+	"gitlab.io",
+	"pages.dev",
+	"vercel.app",
+	"netlify.app",
+	"cloudfront.net",
+	"amazonaws.com",
+	"aliyuncs.com",
+	"myqcloud.com",
+]);
+
+/** Validate domain allow/deny pattern: rejects `*`, multi-level wildcards, overbroad public suffixes, and IP literals in allowlists. */
+export function validateDomainPatternStrict(
+	pattern: string,
+	options: { isAllowlist?: boolean; filePath?: string; fieldPath?: string } = {},
+): string {
+	const raw = pattern.trim().toLowerCase().replace(/\.$/, "");
+	if (!raw) {
+		throw new AssistantConfigError("域名规则不能为空字符串。", {
+			filePath: options.filePath,
+			fieldPath: options.fieldPath,
+		});
+	}
+	if (raw === "*" || raw === "*.*") {
+		throw new AssistantConfigError(`域名规则拒绝过宽通配符 "${pattern}"。`, {
+			filePath: options.filePath,
+			fieldPath: options.fieldPath,
+		});
+	}
+	if (raw.startsWith("*.")) {
+		const suffix = raw.slice(2);
+		if (!suffix || suffix.includes("*") || !suffix.includes(".") || OVERBROAD_PUBLIC_SUFFIXES.has(suffix)) {
+			throw new AssistantConfigError(
+				`域名规则拒绝过宽或非法通配符 "${pattern}"（仅允许左端单级子域通配如 *.python.org）。`,
+				{ filePath: options.filePath, fieldPath: options.fieldPath },
+			);
+		}
+		return raw;
+	}
+	if (raw.includes("*")) {
+		throw new AssistantConfigError(`域名规则仅支持精确主机名或左端单级 *.domain 通配符，拒绝 "${pattern}"。`, {
+			filePath: options.filePath,
+			fieldPath: options.fieldPath,
+		});
+	}
+	// Pure IP literals are forbidden in domain allowlists (per Section 4.4.3).
+	const isIpLiteral = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(raw) || raw.includes(":");
+	if (options.isAllowlist && isIpLiteral) {
+		throw new AssistantConfigError(`域名白名单禁止纯 IP 字面量 "${pattern}"。`, {
+			filePath: options.filePath,
+			fieldPath: options.fieldPath,
+		});
+	}
+	return raw;
+}
+
 function resolveDirPath(rawPath: string, baseDir: string): string {
 	const trimmed = rawPath.trim();
 	return isAbsolute(trimmed) ? resolve(trimmed) : resolve(baseDir, trimmed);
@@ -888,7 +1092,13 @@ function resolveDirPath(rawPath: string, baseDir: string): string {
 
 function buildEffectiveConfig(
 	layers: readonly RawConfigFile[],
-	options: { workspacePath: string; env: NodeJS.ProcessEnv },
+	options: {
+		workspacePath: string;
+		env: NodeJS.ProcessEnv;
+		globalConfigPath?: string;
+		workspaceConfigPath?: string;
+		configPath?: string;
+	},
 ): AssistantConfig {
 	const mergedPrimary: Partial<PrimaryModelConfig> = {};
 	let mergedAsyncCloud: Partial<AsyncCloudModelConfig> = {};
@@ -900,7 +1110,12 @@ function buildEffectiveConfig(
 	let mergedSampling: ModelSamplingConfig | undefined;
 	const mergedCatalog: Record<string, ModelCatalogEntry> = {};
 	let mergedNetwork: Partial<NetworkConfig> = {};
+	const unionDomainDenylist = new Set<string>(DEFAULT_EGRESS_POLICY_CONFIG.blockedDomains);
+	const mergedDomainAllowlist: string[] = [];
+	const mergedExtraReadDenyGlobs: string[] = [];
+	const mergedTrustedRawDocDirs: string[] = [];
 	let mergedRuntime: Partial<RuntimeBudgetAndToolsConfig> = {};
+	const unionDisabledTools = new Set<string>();
 	let mergedContext: Partial<Omit<ContextPolicyConfig, "compaction">> = {};
 	let mergedCompaction: Partial<CompactionPolicyConfig> = {};
 	let mergedIntent: Partial<IntentRouterConfig> = {};
@@ -910,6 +1125,7 @@ function buildEffectiveConfig(
 	let mergedMedia: Partial<MediaLimitsConfig> = {};
 	let mergedEgress: Partial<EgressPolicyConfig> = {};
 	let mergedTools: Partial<ToolsExposureConfig> = {};
+	let mergedMcpServers: Record<string, McpServerConfigEntry> | undefined;
 	let mergedHooks: UserHookConfigEntry[] = [];
 	let credentialsPath: string | undefined;
 
@@ -965,10 +1181,43 @@ function buildEffectiveConfig(
 			Object.assign(mergedCatalog, layer.models.catalog);
 		}
 		if (layer.network) {
-			mergedNetwork = { ...mergedNetwork, ...layer.network };
+			const { domainAllowlist, domainDenylist, ...restNet } = layer.network;
+			mergedNetwork = { ...mergedNetwork, ...restNet };
+			if (domainAllowlist) {
+				mergedDomainAllowlist.length = 0;
+				for (const d of domainAllowlist) {
+					mergedDomainAllowlist.push(
+						validateDomainPatternStrict(d, { isAllowlist: true, fieldPath: "network.domainAllowlist" }),
+					);
+				}
+			}
+			if (domainDenylist) {
+				for (const d of domainDenylist) {
+					unionDomainDenylist.add(
+						validateDomainPatternStrict(d, { isAllowlist: false, fieldPath: "network.domainDenylist" }),
+					);
+				}
+			}
+		}
+		if (layer.security) {
+			if (layer.security.extraReadDenyGlobs) {
+				mergedExtraReadDenyGlobs.length = 0;
+				mergedExtraReadDenyGlobs.push(...layer.security.extraReadDenyGlobs);
+			}
+			if (layer.security.trustedRawDocDirs) {
+				mergedTrustedRawDocDirs.length = 0;
+				mergedTrustedRawDocDirs.push(...layer.security.trustedRawDocDirs);
+			}
 		}
 		if (layer.runtime) {
-			mergedRuntime = { ...mergedRuntime, ...layer.runtime };
+			const { disabledTools, ...restRt } = layer.runtime;
+			mergedRuntime = { ...mergedRuntime, ...restRt };
+			// Strict union semantics: workspace can only ADD disabled tools, never re-enable global ones!
+			if (disabledTools) {
+				for (const t of disabledTools) {
+					if (t.trim()) unionDisabledTools.add(t.trim());
+				}
+			}
 		}
 		if (layer.context) {
 			const { compaction, ...restCtx } = layer.context;
@@ -993,10 +1242,35 @@ function buildEffectiveConfig(
 			mergedMedia = { ...mergedMedia, ...layer.media };
 		}
 		if (layer.egress) {
-			mergedEgress = { ...mergedEgress, ...layer.egress };
+			const { allowedDomains, blockedDomains, ...restEgress } = layer.egress;
+			mergedEgress = { ...mergedEgress, ...restEgress };
+			if (allowedDomains) {
+				mergedDomainAllowlist.length = 0;
+				for (const d of allowedDomains) {
+					mergedDomainAllowlist.push(
+						validateDomainPatternStrict(d, { isAllowlist: true, fieldPath: "egress.allowedDomains" }),
+					);
+				}
+			}
+			if (blockedDomains) {
+				for (const d of blockedDomains) {
+					unionDomainDenylist.add(
+						validateDomainPatternStrict(d, { isAllowlist: false, fieldPath: "egress.blockedDomains" }),
+					);
+				}
+			}
 		}
 		if (layer.tools) {
-			mergedTools = { ...mergedTools, ...layer.tools };
+			const { disabled, ...restTools } = layer.tools;
+			mergedTools = { ...mergedTools, ...restTools };
+			if (disabled) {
+				for (const t of disabled) {
+					if (t.trim()) unionDisabledTools.add(t.trim());
+				}
+			}
+		}
+		if (layer.mcpServers) {
+			mergedMcpServers = { ...(mergedMcpServers ?? {}), ...layer.mcpServers };
 		}
 		if (layer.userHooks) {
 			mergedHooks = layer.userHooks.map((h) => ({
@@ -1070,13 +1344,15 @@ function buildEffectiveConfig(
 		),
 	};
 
+	const disabledList = [...unionDisabledTools];
 	const runtime: RuntimeBudgetAndToolsConfig = {
 		maxIterations: mergedRuntime.maxIterations ?? 25,
 		maxDurationSec: mergedRuntime.maxDurationSec ?? 900,
 		maxTokensPerRun: mergedRuntime.maxTokensPerRun ?? 200_000,
 		maxCostCnyPerRun: mergedRuntime.maxCostCnyPerRun ?? 2.0,
 		verifyCmdTimeoutSec: mergedRuntime.verifyCmdTimeoutSec ?? 60,
-		disabledTools: mergedRuntime.disabledTools ? [...new Set(mergedRuntime.disabledTools)] : [],
+		pythonPath: mergedRuntime.pythonPath,
+		disabledTools: disabledList,
 		logLevel: mergedRuntime.logLevel ?? "info",
 		dailyLimitCny: mergedRuntime.dailyLimitCny,
 		monthlyLimitCny: mergedRuntime.monthlyLimitCny,
@@ -1134,42 +1410,70 @@ function buildEffectiveConfig(
 		diskFreeWarnGb: mergedRetention.diskFreeWarnGb ?? DEFAULT_RETENTION_CONFIG.diskFreeWarnGb,
 	};
 
+	const finalAllowDomains = [...new Set(mergedDomainAllowlist)];
+	const finalDenyDomains = [...unionDomainDenylist];
+
 	const network: NetworkConfig = {
 		proxyUrl: mergedNetwork.proxyUrl || undefined,
 		noProxy: mergedNetwork.noProxy ?? ["127.0.0.1", "localhost", "::1"],
 		requestTimeoutMs: mergedNetwork.requestTimeoutMs ?? 90_000,
 		maxRetries: mergedNetwork.maxRetries ?? 3,
+		domainAllowlist: finalAllowDomains,
+		domainDenylist: finalDenyDomains,
 	};
 
+	const security: SecurityPolicyConfig = {
+		extraReadDenyGlobs: [...new Set(mergedExtraReadDenyGlobs)],
+		trustedRawDocDirs: [...new Set(mergedTrustedRawDocDirs)],
+	};
+
+	const resolvedImgMax =
+		mergedMedia.maxImageSizeBytes ?? mergedMedia.maxFileSizeBytes ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxImageSizeBytes;
 	const media: MediaLimitsConfig = {
 		allowedImageExtensions: mergedMedia.allowedImageExtensions ?? [
 			...DEFAULT_MEDIA_LIMITS_CONFIG.allowedImageExtensions,
 		],
 		allowPdf: mergedMedia.allowPdf ?? DEFAULT_MEDIA_LIMITS_CONFIG.allowPdf,
-		maxFileSizeBytes: mergedMedia.maxFileSizeBytes ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxFileSizeBytes,
+		maxImageSizeBytes: resolvedImgMax,
+		maxPdfSizeBytes: mergedMedia.maxPdfSizeBytes ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxPdfSizeBytes,
+		maxFileSizeBytes: mergedMedia.maxFileSizeBytes ?? resolvedImgMax,
 		maxPdfPagesPerCall: mergedMedia.maxPdfPagesPerCall ?? DEFAULT_MEDIA_LIMITS_CONFIG.maxPdfPagesPerCall,
 	};
 
 	const egress: EgressPolicyConfig = {
-		allowedDomains: mergedEgress.allowedDomains ?? [...DEFAULT_EGRESS_POLICY_CONFIG.allowedDomains],
-		blockedDomains: mergedEgress.blockedDomains ?? [...DEFAULT_EGRESS_POLICY_CONFIG.blockedDomains],
+		allowedDomains: finalAllowDomains,
+		blockedDomains: finalDenyDomains,
 		maxUrlLength: mergedEgress.maxUrlLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxUrlLength,
 		maxBodyBytes: mergedEgress.maxBodyBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyBytes,
-		allowDomains: mergedEgress.allowedDomains ?? [...DEFAULT_EGRESS_POLICY_CONFIG.allowedDomains],
-		denyDomains: mergedEgress.blockedDomains ?? [...DEFAULT_EGRESS_POLICY_CONFIG.blockedDomains],
-		maxParamLength: mergedEgress.maxUrlLength ?? DEFAULT_EGRESS_POLICY_CONFIG.maxUrlLength,
-		maxBodyLength: mergedEgress.maxBodyBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyBytes,
+		allowDomains: finalAllowDomains,
+		denyDomains: finalDenyDomains,
+		maxParamLength: mergedEgress.maxFetchUrlParamChars ?? DEFAULT_EGRESS_POLICY_CONFIG.maxParamLength,
+		maxBodyLength: mergedEgress.maxBodyBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxBodyLength,
+		maxWebSearchQueryChars:
+			mergedEgress.maxWebSearchQueryChars ?? DEFAULT_EGRESS_POLICY_CONFIG.maxWebSearchQueryChars,
+		maxFetchUrlParamChars: mergedEgress.maxFetchUrlParamChars ?? DEFAULT_EGRESS_POLICY_CONFIG.maxFetchUrlParamChars,
+		maxMcpPayloadBytes: mergedEgress.maxMcpPayloadBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxMcpPayloadBytes,
+		minHighEntropyLength: mergedEgress.minHighEntropyLength ?? DEFAULT_EGRESS_POLICY_CONFIG.minHighEntropyLength,
+		minHighEntropyScore: mergedEgress.minHighEntropyScore ?? DEFAULT_EGRESS_POLICY_CONFIG.minHighEntropyScore,
+		minPrivateChineseChars:
+			mergedEgress.minPrivateChineseChars ?? DEFAULT_EGRESS_POLICY_CONFIG.minPrivateChineseChars,
+		minPrivateAsciiChars: mergedEgress.minPrivateAsciiChars ?? DEFAULT_EGRESS_POLICY_CONFIG.minPrivateAsciiChars,
+		maxScrollIndexBytes: mergedEgress.maxScrollIndexBytes ?? DEFAULT_EGRESS_POLICY_CONFIG.maxScrollIndexBytes,
 	};
 
 	const tools: ToolsExposureConfig = {
 		exposureProfile: mergedTools.exposureProfile ?? DEFAULT_TOOLS_EXPOSURE_CONFIG.exposureProfile,
 		profile: mergedTools.exposureProfile ?? DEFAULT_TOOLS_EXPOSURE_CONFIG.exposureProfile,
+		disabled: disabledList,
 	};
 
 	return {
 		schemaVersion: 1,
 		workspacePath: options.workspacePath,
 		credentialsPath,
+		globalConfigPath: options.globalConfigPath,
+		workspaceConfigPath: options.workspaceConfigPath,
+		configPath: options.configPath,
 		models: {
 			primary,
 			asyncCloud,
@@ -1190,6 +1494,7 @@ function buildEffectiveConfig(
 			},
 		},
 		network,
+		security,
 		runtime,
 		context,
 		intentRouter,
@@ -1199,6 +1504,7 @@ function buildEffectiveConfig(
 		media,
 		egress,
 		tools,
+		mcpServers: mergedMcpServers,
 		userHooks: mergedHooks,
 		workspace: {
 			workspaceDir: options.workspacePath,
@@ -1289,10 +1595,13 @@ export class LayeredConfigManager {
 				patch.context?.memoryTocMaxItems !== undefined,
 		);
 
-		const touchesToolDisable = patch.runtime?.disabledTools !== undefined;
+		const touchesToolDisable = patch.runtime?.disabledTools !== undefined || patch.tools?.disabled !== undefined;
 		const touchesHotReload = Boolean(
 			patch.network !== undefined ||
 				patch.runtime !== undefined ||
+				patch.security !== undefined ||
+				patch.egress !== undefined ||
+				patch.tools?.disabled !== undefined ||
 				patch.models?.rerank?.enabled !== undefined ||
 				patch.models?.rerank?.timeoutMs !== undefined ||
 				patch.models?.ollama?.sidecarTimeoutMs !== undefined ||
@@ -1335,14 +1644,40 @@ export class LayeredConfigManager {
 			flags: { ...this.current.flags },
 			media: { ...this.current.media },
 			egress: { ...this.current.egress },
+			security: {
+				...this.current.security,
+				extraReadDenyGlobs: [...this.current.security.extraReadDenyGlobs],
+				trustedRawDocDirs: [...this.current.security.trustedRawDocDirs],
+			},
 			tools: { ...this.current.tools },
+			mcpServers: { ...this.current.mcpServers },
 			userHooks: [...this.current.userHooks],
 		};
 
+		// Note: runtime hot-patch allows explicit removal (e.g. /tools enable or /security domain remove),
+		// so rebuild directly with overridden arrays rather than unioning removed items back.
 		this.current = buildEffectiveConfig([baseLayer, patch], {
 			workspacePath: this.current.workspacePath,
 			env: process.env,
+			globalConfigPath: this.current.globalConfigPath,
+			workspaceConfigPath: this.current.workspaceConfigPath,
+			configPath: this.current.configPath,
 		});
+		if (patch.runtime?.disabledTools !== undefined || patch.tools?.disabled !== undefined) {
+			const exactDisabled = [
+				...new Set([...(patch.runtime?.disabledTools ?? []), ...(patch.tools?.disabled ?? [])]),
+			];
+			this.current.runtime.disabledTools = exactDisabled;
+			this.current.tools.disabled = exactDisabled;
+		}
+		if (patch.network?.domainDenylist !== undefined || patch.egress?.blockedDomains !== undefined) {
+			const exactDeny = [
+				...new Set([...(patch.network?.domainDenylist ?? []), ...(patch.egress?.blockedDomains ?? [])]),
+			];
+			this.current.network.domainDenylist = exactDeny;
+			this.current.egress.blockedDomains = exactDeny;
+			this.current.egress.denyDomains = exactDeny;
+		}
 
 		const requiresNextSession = touchesSessionLocked || touchesToolDisable;
 		return {
@@ -1426,7 +1761,14 @@ export function loadAssistantConfig(options: LoadAssistantConfigOptions = {}): A
 		layers.push(options.runtimeOverride);
 	}
 
-	return buildEffectiveConfig(layers, { workspacePath, env });
+	return buildEffectiveConfig(layers, {
+		workspacePath,
+		env,
+		globalConfigPath: existsSync(globalPath) ? globalPath : undefined,
+		workspaceConfigPath:
+			existsSync(wsConfigPath) && resolve(wsConfigPath) !== resolve(globalPath) ? wsConfigPath : undefined,
+		configPath: options.configPath ? globalPath : undefined,
+	});
 }
 
 /**

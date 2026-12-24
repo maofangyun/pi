@@ -17,12 +17,16 @@ export interface UndoBackupEntry {
 	targetPath: string;
 	sessionId: string;
 	entryId: string;
-	op: "write" | "edit";
+	op: "write" | "edit" | "fs_manage";
 	/** Null when `write` created a brand-new file (undo deletes it). */
 	beforeSha256: string | null;
 	beforeBlob: string | null;
-	afterSha256: string;
-	afterBlob: string;
+	/** Null when `fs_manage(delete)` removed the file. */
+	afterSha256: string | null;
+	afterBlob: string | null;
+	/** Original/destination paths for `fs_manage(move)`. */
+	moveFromPath?: string;
+	moveToPath?: string;
 	status: "active" | "undone";
 	createdAt: string;
 }
@@ -32,9 +36,11 @@ export interface RedoSlotEntry {
 	targetPath: string;
 	/** Disk hash expected right after `/undo-edit` (`null` if `/undo-edit` deleted a newly created file). */
 	expectedCurrentSha256: string | null;
-	/** Target hash & blob to restore on `/redo-edit`. */
-	restoreSha256: string;
-	restoreBlob: string;
+	/** Target hash & blob to restore on `/redo-edit` (`null` if redo re-deletes the file). */
+	restoreSha256: string | null;
+	restoreBlob: string | null;
+	moveFromPath?: string;
+	moveToPath?: string;
 	undoneAt: string;
 }
 
@@ -57,7 +63,7 @@ export type UndoOperationOutcome =
 	| { kind: "empty"; message: string };
 
 export const UNDO_LIST_HEADER_NOTICE =
-	"【提示】仅包含外部受控目录 (cwd) 的 write/edit 改动，不含 bash 改动；knowledge/ 笔记与记忆变更请通过 Git 历史回滚。";
+	"【提示】仅包含外部受控目录 (cwd) 的 write/edit/fs_manage 改动，不含 bash 改动；knowledge/ 笔记与记忆变更请通过 Git 历史回滚。";
 
 /**
  * Decoupled external-directory pre-write snapshot & single-step per-file undo/redo manager (`state/backups/`):
@@ -175,6 +181,49 @@ export class ExternalEditUndoStore {
 		};
 	}
 
+	/** Record a reversible `fs_manage(delete | move)` snapshot in `state/backups/` (called by `fs_manage` executor). */
+	recordFsManageSnapshot(params: {
+		action: "delete" | "move";
+		sourcePath: string;
+		destPath?: string;
+		beforeBytes: Buffer;
+		sessionId: string;
+		entryId?: string;
+		cwd?: string;
+	}): UndoBackupEntry | undefined {
+		const normSource = normalizeWindowsPath(params.sourcePath, params.cwd);
+		if (isSubpathOrEqual(normSource, this.normWorkspaceRoot)) return undefined;
+		if (params.beforeBytes.byteLength > LARGE_FILE_BACKUP_AND_HASH_LIMIT_BYTES) return undefined;
+
+		mkdirSync(this.blobsDir, { recursive: true });
+		const beforeSha = sha256Buffer(params.beforeBytes);
+		const beforeBlob = this.persistBlob(beforeSha, params.beforeBytes);
+		const normDest = params.destPath ? normalizeWindowsPath(params.destPath, params.cwd) : undefined;
+		const record: UndoBackupEntry = {
+			backupId: generateUlid("bak"),
+			targetPath: normSource,
+			sessionId: params.sessionId,
+			entryId: params.entryId ?? "",
+			op: "fs_manage",
+			beforeSha256: beforeSha,
+			beforeBlob,
+			afterSha256: params.action === "delete" ? null : beforeSha,
+			afterBlob: params.action === "delete" ? null : beforeBlob,
+			...(params.action === "move" && normDest ? { moveFromPath: normSource, moveToPath: normDest } : {}),
+			status: "active",
+			createdAt: new Date().toISOString(),
+		};
+
+		withProperFileLockSync(this.indexFilePath, () => {
+			const payload = this.readIndexUnlocked();
+			payload.undoStack.push(record);
+			payload.redoSlots[normSource] = null;
+			if (normDest) payload.redoSlots[normDest] = null;
+			this.writeIndexUnlocked(payload);
+		});
+		return record;
+	}
+
 	/** List recent active undo records in reverse chronological order, marking off-branch entries. */
 	listUndoCandidates(
 		activeBranchEntryIds?: ReadonlySet<string>,
@@ -214,7 +263,7 @@ export class ExternalEditUndoStore {
 			for (let i = payload.undoStack.length - 1; i >= 0; i--) {
 				const rec = payload.undoStack[i];
 				if (!rec || rec.status !== "active") continue;
-				if (!filterNorm || rec.targetPath === filterNorm) {
+				if (!filterNorm || rec.targetPath === filterNorm || rec.moveToPath === filterNorm) {
 					targetIdx = i;
 					break;
 				}
@@ -230,14 +279,16 @@ export class ExternalEditUndoStore {
 			}
 
 			const rec = payload.undoStack[targetIdx]!;
-			const currentDiskSha = existsSync(rec.targetPath) ? sha256Buffer(readFileSync(rec.targetPath)) : null;
+			const isMove = rec.op === "fs_manage" && Boolean(rec.moveToPath);
+			const checkPath = isMove ? rec.moveToPath! : rec.targetPath;
+			const currentDiskSha = existsSync(checkPath) ? sha256Buffer(readFileSync(checkPath)) : null;
 
 			if (currentDiskSha !== rec.afterSha256 && !options.forceOverwrite) {
 				let diffPreview: string | undefined;
 				if (currentDiskSha !== null && rec.afterBlob && existsSync(rec.afterBlob)) {
 					try {
 						const expectedText = readFileSync(rec.afterBlob, "utf8");
-						const actualText = readFileSync(rec.targetPath, "utf8");
+						const actualText = readFileSync(checkPath, "utf8");
 						diffPreview = generateDiffString(expectedText, actualText).diff;
 					} catch {
 						diffPreview = undefined;
@@ -247,7 +298,7 @@ export class ExternalEditUndoStore {
 					kind: "conflict",
 					targetPath: rec.targetPath,
 					backupId: rec.backupId,
-					expectedSha256: rec.afterSha256,
+					expectedSha256: rec.afterSha256 ?? "(文件应不存在)",
 					actualSha256: currentDiskSha,
 					diffPreview,
 				};
@@ -256,8 +307,8 @@ export class ExternalEditUndoStore {
 			// If forced overwrite over external edit, save current disk bytes so redo restores what was just on disk
 			let redoRestoreSha = rec.afterSha256;
 			let redoRestoreBlob = rec.afterBlob;
-			if (currentDiskSha !== null && currentDiskSha !== rec.afterSha256 && existsSync(rec.targetPath)) {
-				const curBytes = readFileSync(rec.targetPath);
+			if (currentDiskSha !== null && currentDiskSha !== rec.afterSha256 && existsSync(checkPath)) {
+				const curBytes = readFileSync(checkPath);
 				redoRestoreSha = currentDiskSha;
 				redoRestoreBlob = this.persistBlob(currentDiskSha, curBytes);
 			}
@@ -274,6 +325,9 @@ export class ExternalEditUndoStore {
 				}
 				mkdirSync(dirname(rec.targetPath), { recursive: true });
 				copyFileSync(rec.beforeBlob, rec.targetPath);
+				if (isMove && rec.moveToPath && existsSync(rec.moveToPath) && rec.moveToPath !== rec.targetPath) {
+					rmSync(rec.moveToPath, { force: true });
+				}
 			}
 
 			rec.status = "undone";
@@ -283,6 +337,7 @@ export class ExternalEditUndoStore {
 				expectedCurrentSha256: rec.beforeSha256,
 				restoreSha256: redoRestoreSha,
 				restoreBlob: redoRestoreBlob,
+				...(isMove ? { moveFromPath: rec.moveFromPath, moveToPath: rec.moveToPath } : {}),
 				undoneAt: new Date().toISOString(),
 			};
 			this.writeIndexUnlocked(payload);
@@ -329,11 +384,24 @@ export class ExternalEditUndoStore {
 				};
 			}
 
-			if (!existsSync(chosen.restoreBlob)) {
-				throw new AssistantError("IO_ERROR", `Redo 快照缺失：${chosen.restoreBlob}`);
+			let deletedNewFile = false;
+			if (chosen.restoreSha256 === null || chosen.restoreBlob === null) {
+				// Redo of an `fs_manage(delete)` removes the file again.
+				if (existsSync(chosen.targetPath)) {
+					rmSync(chosen.targetPath, { force: true });
+				}
+				deletedNewFile = true;
+			} else {
+				if (!existsSync(chosen.restoreBlob)) {
+					throw new AssistantError("IO_ERROR", `Redo 快照缺失：${chosen.restoreBlob}`);
+				}
+				const destPath = chosen.moveToPath ?? chosen.targetPath;
+				mkdirSync(dirname(destPath), { recursive: true });
+				copyFileSync(chosen.restoreBlob, destPath);
+				if (chosen.moveToPath && existsSync(chosen.targetPath) && chosen.moveToPath !== chosen.targetPath) {
+					rmSync(chosen.targetPath, { force: true });
+				}
 			}
-			mkdirSync(dirname(chosen.targetPath), { recursive: true });
-			copyFileSync(chosen.restoreBlob, chosen.targetPath);
 
 			// Reactivate the original backup entry and clear the redo slot
 			const orig = payload.undoStack.find((x) => x.backupId === chosen.sourceBackupId);
@@ -349,7 +417,7 @@ export class ExternalEditUndoStore {
 				kind: "restored",
 				targetPath: chosen.targetPath,
 				backupId: chosen.sourceBackupId,
-				deletedNewFile: false,
+				deletedNewFile,
 			};
 		});
 	}

@@ -19,7 +19,7 @@ import { existsSync, readFileSync, rmSync, statfsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type AssistantConfig, assertConfigHasNoPlaintextKeys } from "../config.ts";
+import { type AssistantConfig, assertConfigHasNoPlaintextKeys, getAssistantPiAgentDir } from "../config.ts";
 import type { StaticPrefixSegmentBreakdown } from "../context/system-prompt.ts";
 import type { AssistantError, AssistantErrorCode } from "../errors.ts";
 import { MemoryIndexDatabase } from "../memory/memory-index-db.ts";
@@ -152,7 +152,9 @@ export async function runDoctorChecks(
 	const credHealth = credentialStore.verifyHealth();
 	const activeEnvPlaintextKeys = BUILTIN_PROVIDER_ENV_BLACKLIST.filter((k) => Boolean(env[k]?.trim()));
 	const defaultAuthJson = options.authJsonPath ?? join(homedir(), ".pi", "agent", "auth.json");
+	const isolatedAuthJson = join(getAssistantPiAgentDir(env), "auth.json");
 	const hasLegacyAuthJson = existsSync(defaultAuthJson);
+	const hasIsolatedAuthJson = existsSync(isolatedAuthJson);
 
 	if (!credHealth.ok) {
 		items.push({
@@ -163,13 +165,16 @@ export async function runDoctorChecks(
 			detail: `DPAPI 单次批量解密失败（${credHealth.failedRefs.map((r) => `${r.ref}: ${r.error}`).join(", ")}）`,
 			fixHint: "使用 /credentials set <名称> 重新录入凭据（跨机器/重装系统后旧 DPAPI 密文无法在新机器解密）。",
 		});
-	} else if (activeEnvPlaintextKeys.length > 0 || hasLegacyAuthJson) {
+	} else if (activeEnvPlaintextKeys.length > 0 || hasLegacyAuthJson || hasIsolatedAuthJson) {
 		const migrationNotes: string[] = [];
 		if (activeEnvPlaintextKeys.length > 0) {
 			migrationNotes.push(`宿主环境变量中存在明文 Key (${activeEnvPlaintextKeys.join(", ")})`);
 		}
+		if (hasIsolatedAuthJson) {
+			migrationNotes.push(`检测到隔离目录明文凭据文件 ${isolatedAuthJson}`);
+		}
 		if (hasLegacyAuthJson) {
-			migrationNotes.push(`检测到旧版明文文件 ${defaultAuthJson}`);
+			migrationNotes.push(`检测到旧版全局明文文件 ${defaultAuthJson}`);
 		}
 		items.push({
 			id: "credentials",
@@ -184,7 +189,7 @@ export async function runDoctorChecks(
 			id: "credentials",
 			name: "Windows DPAPI 凭据库 (credentials.dat)",
 			status: "ok",
-			detail: `DPAPI 凭据库健康（已加密存储 ${credHealth.total} 条，未检测到残留明文环境变量）`,
+			detail: `DPAPI 凭据库健康（已加密存储 ${credHealth.total} 条，隔离 pi-agent 与全局均无残留明文凭据）`,
 		});
 	}
 
@@ -500,8 +505,8 @@ export async function runDoctorChecks(
 			name: `执行沙箱与网络边界 (${sandboxImage})`,
 			status: config.flags.dockerSandbox ? "fail" : "warn",
 			errorCode: "SANDBOX_UNAVAILABLE",
-			detail: `Docker 引擎未运行 — ⚠️ 降级至宿主机受控执行的数据脚本【不具备网络隔离能力】（已启用云端外发通道: ${enabledChannelsSummary}）`,
-			fixHint: "安装并启动 Windows Docker Desktop 并构建镜像以获得 --network=none 强禁网隔离",
+			detail: `Docker 引擎未运行 — ⚠️ 降级至宿主机 Git Bash 受控执行的命令/脚本【具备网络与当前 Windows 用户本地文件系统读写权限，无容器隔离】；仅严格只读单命令白名单免审，按脚本豁免绑定 (run_id, normalized_cwd, script_file_sha256)（已启用云端外发通道: ${enabledChannelsSummary}）`,
+			fixHint: "安装并启动 Windows Docker Desktop 并构建镜像以获得 --network=none 与 .git:ro 强隔离",
 		});
 	} else if (!dockerStatus.imageExists) {
 		items.push({
@@ -517,20 +522,26 @@ export async function runDoctorChecks(
 			id: "docker_sandbox",
 			name: `执行沙箱与网络边界 (${sandboxImage})`,
 			status: "ok",
-			detail: `Docker 引擎与禁网镜像已就绪 (--network=none)；活跃云通道: ${enabledChannelsSummary}`,
+			detail: `Docker 引擎与禁网镜像已就绪 (--network=none, .git:ro)；活跃云通道: ${enabledChannelsSummary}`,
 		});
 	}
 
 	const gov = options.toolGovernance ?? runtime.toolGovernance;
 	if (gov) {
 		const health = gov.getHealthSummary();
+		const schemaStats = gov.estimateSchemaTokens();
+		const schemaDetail = `活跃 Schema 估算=${schemaStats.totalTokens} Tokens (Top: ${[...schemaStats.byTool]
+			.sort((a, b) => b.tokens - a.tokens)
+			.slice(0, 5)
+			.map((item) => `${item.name}=${item.tokens}T`)
+			.join(", ")})`;
 		if (health.unhealthy.length > 0) {
 			items.push({
 				id: "tools_health",
 				name: "工具注册与运行健康度 (ToolGovernance)",
 				status: "fail",
 				errorCode: "TOOL_DISABLED",
-				detail: `检测到连续失败的不健康工具: ${health.unhealthy.join(", ")}`,
+				detail: `检测到连续失败的不健康工具: ${health.unhealthy.join(", ")}；${schemaDetail}`,
 				fixHint: "检查对应外部后端连通性或使用 /tools disable 临时隔离故障工具",
 			});
 		} else if (health.degraded.length > 0) {
@@ -538,14 +549,14 @@ export async function runDoctorChecks(
 				id: "tools_health",
 				name: "工具注册与运行健康度 (ToolGovernance)",
 				status: "warn",
-				detail: `部分工具近期出现失败 (degraded): ${health.degraded.join(", ")}`,
+				detail: `部分工具近期出现失败 (degraded): ${health.degraded.join(", ")}；${schemaDetail}`,
 			});
 		} else {
 			items.push({
 				id: "tools_health",
 				name: "工具注册与运行健康度 (ToolGovernance)",
 				status: "ok",
-				detail: `已注册 ${health.total} 个工具（启用=${health.enabled}，禁用=${health.disabled}，健康=${health.healthy}）`,
+				detail: `已注册 ${health.total} 个工具（启用=${health.enabled}，禁用=${health.disabled}，健康=${health.healthy}）；${schemaDetail}`,
 			});
 		}
 	}
@@ -745,14 +756,15 @@ function checkPythonAndGitBash(env: NodeJS.ProcessEnv, gitBashProbe?: () => GitB
 
 	if (!py.available || !gitBash.available) {
 		const parts: string[] = [];
-		if (!py.available) parts.push("缺少 python3 + pymupdf（PDF 解析将自动降级跳过）");
+		if (!py.available)
+			parts.push("缺少真实 Python 3 + pymupdf（已排除 WindowsApps 商店空桩，优先探测 py -3；PDF 解析将降级跳过）");
 		if (!gitBash.available) parts.push(`未检测到 Git Bash (${gitBash.reason ?? "宿主机 bash 受限"})`);
 		return {
 			id: "host_toolchain",
-			name: "本机辅助工具链 (Git Bash + python3/pymupdf)",
+			name: "本机辅助工具链 (Git Bash + Python 3/PyMuPDF)",
 			status: "warn",
 			detail: parts.join("；"),
-			fixHint: `${!py.available ? "pip install pymupdf；" : ""}${!gitBash.available ? "安装 Git for Windows 或配置 PI_GIT_BASH_PATH" : ""}`,
+			fixHint: `${!py.available ? "安装真实 Python 3 后执行 py -3 -m pip install pymupdf；" : ""}${!gitBash.available ? "安装 Git for Windows 或配置 PI_GIT_BASH_PATH" : ""}`,
 		};
 	}
 

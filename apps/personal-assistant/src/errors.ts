@@ -1,4 +1,4 @@
-// Standard 28-code structured error contract and boundary exception normalizer (Section 1.6).
+// Standard 35-code structured error contract and boundary exception normalizer (Section 1.6).
 
 export const ALL_ASSISTANT_ERROR_CODES = [
 	"CONFIG_INVALID",
@@ -11,11 +11,16 @@ export const ALL_ASSISTANT_ERROR_CODES = [
 	"INTENT_DEGRADED",
 	"BUDGET_EXHAUSTED",
 	"SECURITY_BLOCKED",
+	"DOMAIN_BLOCKED",
 	"USER_REJECTED",
 	"SIDECAR_FAIL_CLOSED",
 	"SANDBOX_UNAVAILABLE",
 	"TOOL_DISABLED",
+	"TOOL_ACTIVATION_LIMIT",
+	"TOOL_TIMEOUT",
 	"TOOL_EXECUTION_ERROR",
+	"MCP_UNAVAILABLE",
+	"IDEMPOTENCY_UNCERTAIN",
 	"FILE_STALE_READ",
 	"PATH_OUT_OF_BOUNDS",
 	"ENCODING_ERROR",
@@ -24,8 +29,10 @@ export const ALL_ASSISTANT_ERROR_CODES = [
 	"INDEX_CORRUPTED",
 	"SCHEMA_VERSION_MISMATCH",
 	"OCR_PAGE_LIMIT_EXCEEDED",
+	"MEDIA_LIMIT_EXCEEDED",
 	"GIT_ERROR",
 	"IO_ERROR",
+	"NETWORK_ERROR",
 	"NETWORK_PROXY_ERROR",
 	"SESSION_NOT_FOUND",
 	"INTERNAL_ERROR",
@@ -84,6 +91,10 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 		retryable: false,
 		recoveryHint: "操作命中安全红线被拦截，请核查目标路径、命令参数或外联策略。",
 	},
+	DOMAIN_BLOCKED: {
+		retryable: false,
+		recoveryHint: "目标域名命中 network.domainDenylist 黑名单被硬阻断，请更换合规来源或检查 /security domain。",
+	},
 	USER_REJECTED: {
 		retryable: false,
 		recoveryHint: "用户已拒绝该高风险操作，请根据用户反馈调整方案。",
@@ -94,15 +105,32 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 	},
 	SANDBOX_UNAVAILABLE: {
 		retryable: false,
-		recoveryHint: "Windows Docker 沙箱不可用，请启动 Docker Desktop 或在人工确认联网风险后使用宿主机受控执行。",
+		recoveryHint:
+			"Windows Docker 沙箱或 Git Bash 不可用，请启动 Docker Desktop、安装 Git for Windows 或运行 /doctor 排查。",
 	},
 	TOOL_DISABLED: {
 		retryable: false,
-		recoveryHint: "该工具已被停用，如需恢复请执行 /tools enable <name>。",
+		recoveryHint: "该工具已被停用或未在治理注册表登记，如需恢复请执行 /tools enable <name>。",
+	},
+	TOOL_ACTIVATION_LIMIT: {
+		retryable: false,
+		recoveryHint: "本会话动态激活的外部 MCP 工具已达上限（20 个），请开启新会话继续。",
+	},
+	TOOL_TIMEOUT: {
+		retryable: true,
+		recoveryHint: "工具执行超过单次超时上限，请缩小处理范围、优化脚本或检查目标服务响应。",
 	},
 	TOOL_EXECUTION_ERROR: {
 		retryable: true,
 		recoveryHint: "工具执行返回错误，请根据错误输出修正参数后重试。",
+	},
+	MCP_UNAVAILABLE: {
+		retryable: true,
+		recoveryHint: "外部 MCP Server 建连失败或已标记 unhealthy，请检查服务进程、凭据及 /mcp permissions。",
+	},
+	IDEMPOTENCY_UNCERTAIN: {
+		retryable: false,
+		recoveryHint: "检测到崩溃前未决的副作用调用（uncertain），严禁自动重放，请在交互恢复入口人工选择跳过或确认重跑。",
 	},
 	FILE_STALE_READ: {
 		retryable: true,
@@ -138,6 +166,11 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 		recoveryHint:
 			"单次自动云端 OCR 扫描页数超过上限（默认 10 页），请使用 /reindex <path> --pages <range> 显式放行。",
 	},
+	MEDIA_LIMIT_EXCEEDED: {
+		retryable: false,
+		recoveryHint:
+			"媒体文件格式、体积或单次 PDF 页数超过上限（图 ≤10MB、PDF ≤50MB、单次 ≤3 页），请压缩或拆分后重试。",
+	},
 	GIT_ERROR: {
 		retryable: true,
 		recoveryHint: "knowledge/ Git 仓库操作异常，请运行 /doctor 检查 git.exe、提交身份与工作区状态。",
@@ -145,6 +178,10 @@ const DEFAULT_ERROR_META: Readonly<Record<AssistantErrorCode, { retryable: boole
 	IO_ERROR: {
 		retryable: true,
 		recoveryHint: "本地磁盘读写异常（文件不存在、权限不足或被其他程序占用），请检查文件状态后重试。",
+	},
+	NETWORK_ERROR: {
+		retryable: true,
+		recoveryHint: "外部网络请求失败或目标服务返回异常状态，请检查目标地址、网络连通性后重试。",
 	},
 	NETWORK_PROXY_ERROR: {
 		retryable: true,
@@ -167,7 +204,7 @@ export interface AssistantErrorOptions {
 	cause?: unknown;
 }
 
-/** Unified structured error carrying one of the 28 standard AssistantErrorCode values. */
+/** Unified structured error carrying one of the 35 standard AssistantErrorCode values. */
 export class AssistantError extends Error {
 	readonly code: AssistantErrorCode;
 	readonly retryable: boolean;

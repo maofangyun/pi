@@ -51,6 +51,9 @@ export interface TraceTurnRecord {
 	sidecarBlocks: number;
 	activatedArtifacts: string[];
 	approvalIds?: string[];
+	cacheRebuildReason?: "tool_activation" | "thinking_toggle" | "compaction";
+	tainted?: boolean;
+	taintSources?: string[];
 }
 
 export interface TraceSummary {
@@ -60,6 +63,11 @@ export interface TraceSummary {
 	reasoningTokens: number;
 	cacheReadTokens: number;
 	cacheHitRate: number;
+	cacheHitRateExcludingToolActivation: number;
+	toolActivationTurns: number;
+	taintedTurns: number;
+	taintedTurnRatio: number;
+	taintSourceCounts: Record<string, number>;
 	avgTtftMs: number | null;
 	totalDurationMs: number;
 	estimatedCostUsd: number;
@@ -84,6 +92,8 @@ export interface AttachTraceOptions {
 	costLedger?: CostBudgetLedger;
 	modelRouter?: ModelRouter;
 	getTodos?: () => readonly TodoItem[];
+	getTaintState?: () => { tainted: boolean; sources: string[] };
+	consumeCacheRebuildReason?: () => "tool_activation" | "thinking_toggle" | "compaction" | undefined;
 }
 
 const DEFAULT_BUDGET: TraceBudgetConfig = {
@@ -178,6 +188,11 @@ export function summarizeTraceRecords(records: readonly TraceTurnRecord[]): Trac
 	let outputTokens = 0;
 	let reasoningTokens = 0;
 	let cacheReadTokens = 0;
+	let stableInputTokens = 0;
+	let stableCacheReadTokens = 0;
+	let toolActivationTurns = 0;
+	let taintedTurns = 0;
+	const taintSourceCounts: Record<string, number> = {};
 	let totalDurationMs = 0;
 	let estimatedCostUsd = 0;
 	let totalToolCalls = 0;
@@ -192,6 +207,18 @@ export function summarizeTraceRecords(records: readonly TraceTurnRecord[]): Trac
 		outputTokens += rec.outputTokens;
 		reasoningTokens += rec.reasoningTokens;
 		cacheReadTokens += rec.cacheReadTokens;
+		if (rec.cacheRebuildReason === "tool_activation") {
+			toolActivationTurns += 1;
+		} else {
+			stableInputTokens += rec.inputTokens;
+			stableCacheReadTokens += rec.cacheReadTokens;
+		}
+		if (rec.tainted) {
+			taintedTurns += 1;
+			for (const src of rec.taintSources ?? []) {
+				taintSourceCounts[src] = (taintSourceCounts[src] ?? 0) + 1;
+			}
+		}
 		totalDurationMs += rec.durationMs;
 		estimatedCostUsd += rec.estimatedCostUsd;
 		if (typeof rec.ttftMs === "number") ttfts.push(rec.ttftMs);
@@ -215,6 +242,11 @@ export function summarizeTraceRecords(records: readonly TraceTurnRecord[]): Trac
 		reasoningTokens,
 		cacheReadTokens,
 		cacheHitRate: computeCacheHitRate(inputTokens, cacheReadTokens),
+		cacheHitRateExcludingToolActivation: computeCacheHitRate(stableInputTokens, stableCacheReadTokens),
+		toolActivationTurns,
+		taintedTurns,
+		taintedTurnRatio: records.length > 0 ? Math.round((taintedTurns / records.length) * 10_000) / 10_000 : 0,
+		taintSourceCounts,
 		avgTtftMs,
 		totalDurationMs,
 		estimatedCostUsd: Math.round(estimatedCostUsd * 1_000_000) / 1_000_000,
@@ -229,11 +261,20 @@ export function summarizeTraceRecords(records: readonly TraceTurnRecord[]): Trac
 /** Format a concise Trace summary for /trace command output. */
 export function formatTraceSummary(summary: TraceSummary, scopeLabel: string): string {
 	const cachePct = `${(summary.cacheHitRate * 100).toFixed(1)}%`;
+	const stableCachePct = `${(summary.cacheHitRateExcludingToolActivation * 100).toFixed(1)}%`;
+	const taintedPct = `${(summary.taintedTurnRatio * 100).toFixed(1)}%`;
 	const toolPct = `${(summary.toolSuccessRate * 100).toFixed(1)}%`;
 	const lines = [
 		`Trace 统计 (${scopeLabel})`,
 		`- 轮次: ${summary.turns} | 总耗时: ${summary.totalDurationMs}ms | 平均 TTFT: ${summary.avgTtftMs !== null ? `${summary.avgTtftMs}ms` : "N/A"}`,
-		`- Token: input=${summary.inputTokens}, cacheRead=${summary.cacheReadTokens} (Prompt Cache 命中率 ${cachePct}), output=${summary.outputTokens}, reasoning=${summary.reasoningTokens}`,
+		`- Token: input=${summary.inputTokens}, cacheRead=${summary.cacheReadTokens} (Prompt Cache 命中率 ${cachePct}，排除 tool_activation=${stableCachePct}, 激活轮=${summary.toolActivationTurns}), output=${summary.outputTokens}, reasoning=${summary.reasoningTokens}`,
+		`- 污染态势: tainted 轮次=${summary.taintedTurns}/${summary.turns} (${taintedPct})${
+			Object.keys(summary.taintSourceCounts).length > 0
+				? ` [${Object.entries(summary.taintSourceCounts)
+						.map(([k, v]) => `${k}:${v}`)
+						.join(", ")}]`
+				: ""
+		}`,
 		`- 估算费用: $${summary.estimatedCostUsd.toFixed(4)}`,
 		`- 工具调用: ${summary.totalToolCalls} 次 (成功率 ${toolPct}) | RAG 检索: ${summary.ragQueryCount} 次 | Sidecar 拦截: ${summary.sidecarBlocks} 次`,
 	];
@@ -428,6 +469,8 @@ export function attachTraceModule(
 			runId && options.hitlStore ? options.hitlStore.findByRunId(runId).map((a) => a.id) : undefined;
 
 		const activeParams = options.modelRouter?.getActiveParams();
+		const taint = options.getTaintState?.();
+		const cacheRebuildReason = options.consumeCacheRebuildReason?.();
 		store.append({
 			timestamp: new Date().toISOString(),
 			sessionId,
@@ -453,6 +496,10 @@ export function attachTraceModule(
 			sidecarBlocks: turnSidecarBlocks,
 			activatedArtifacts: turnActivatedArtifacts,
 			approvalIds: runApprovals && runApprovals.length > 0 ? runApprovals : undefined,
+			...(cacheRebuildReason ? { cacheRebuildReason } : {}),
+			...(taint
+				? { tainted: taint.tainted, ...(taint.sources.length > 0 ? { taintSources: taint.sources } : {}) }
+				: {}),
 		});
 
 		if (options.costLedger) {
